@@ -1,4 +1,3 @@
-
 import { useEffect, useState } from "react";
 import {
   Activity,
@@ -12,7 +11,10 @@ import {
   AlertCircle,
   Plus,
   Rocket,
+  GitBranch,
+  ExternalLink,
 } from "lucide-react";
+
 import "./App.css";
 
 const API_URL = "http://127.0.0.1:8000";
@@ -24,6 +26,10 @@ function App() {
   const [monitors, setMonitors] = useState([]);
   const [logs, setLogs] = useState([]);
   const [alerts, setAlerts] = useState([]);
+  const [githubRuns, setGithubRuns] = useState([]);
+  const [githubLoading, setGithubLoading] = useState(false);
+  const [githubSyncing, setGithubSyncing] = useState(false);
+  const [githubError, setGithubError] = useState("");
   const [alertLoading, setAlertLoading] = useState("");
   const [logLevel, setLogLevel] = useState("ALL");
   const [logSearch, setLogSearch] = useState("");
@@ -40,7 +46,108 @@ function App() {
     version: "v1.0.0",
   });
 
+  async function fetchGitHubWorkflowRuns() {
+    try {
+      setGithubLoading(true);
+      setGithubError("");
+
+      const response = await fetch(
+        `${API_URL}/api/github/workflow-runs`
+      );
+
+      if (!response.ok) {
+        throw new Error("Unable to retrieve GitHub workflow runs.");
+      }
+
+      const data = await response.json();
+      setGithubRuns(data.workflow_runs || []);
+    } catch (err) {
+      setGithubError(err.message);
+    } finally {
+      setGithubLoading(false);
+    }
+  }
+
+  async function handleGitHubSync() {
+    try {
+      setGithubSyncing(true);
+      setGithubError("");
+
+      const response = await fetch(
+        `${API_URL}/api/github/sync`,
+        { method: "POST" }
+      );
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          result.detail || "GitHub synchronization failed."
+        );
+      }
+
+      await fetchGitHubWorkflowRuns();
+
+      setFormMessage(
+        `GitHub synchronization successful! ${result.synced_count} workflow runs retrieved.`
+      );
+    } catch (err) {
+      setGithubError(err.message);
+    } finally {
+      setGithubSyncing(false);
+    }
+  }
+
   async function fetchDashboard() {
+    async function fetchGitHubWorkflowRuns() {
+      try {
+        setGithubLoading(true);
+        setGithubError("");
+
+        const response = await fetch(
+          `${API_URL}/api/github/workflow-runs`
+        );
+
+        if (!response.ok) {
+          throw new Error("Unable to retrieve GitHub workflow runs.");
+        }
+
+        const data = await response.json();
+        setGithubRuns(data.workflow_runs || []);
+      } catch (err) {
+        setGithubError(err.message);
+      } finally {
+        setGithubLoading(false);
+      }
+    }
+
+    async function handleGitHubSync() {
+      try {
+        setGithubSyncing(true);
+        setGithubError("");
+
+        const response = await fetch(
+          `${API_URL}/api/github/sync`,
+          { method: "POST" }
+        );
+
+        const result = await response.json();
+
+        if (!response.ok) {
+          throw new Error(result.detail || "GitHub synchronization failed.");
+        }
+
+        await fetchGitHubWorkflowRuns();
+
+        setFormMessage(
+          `GitHub synchronization successful! ${result.synced_count} workflow runs retrieved.`
+        );
+      } catch (err) {
+        setGithubError(err.message);
+      } finally {
+        setGithubSyncing(false);
+      }
+    }
     try {
       setError("");
       const [
@@ -83,6 +190,7 @@ function App() {
       setMonitors(monitorData.monitors || []);
       setLogs(logsData.logs || []);
       setAlerts(alertsData.alerts || []);
+      await fetchGitHubWorkflowRuns();
     } catch (err) {
       setError(
         "Unable to connect to the backend. Make sure FastAPI is running on port 8000."
@@ -323,6 +431,10 @@ function App() {
           <a className="nav-item" href="#alerts">
             <AlertCircle size={18} />
             Alerts
+          </a>
+          <a className="nav-item" href="#github">
+            <GitBranch size={18} />
+            GitHub Actions
           </a>
         </nav>
 
@@ -651,6 +763,163 @@ function App() {
 
 
         {/* Stage 5: Application Health Monitoring */}
+
+        {/* Stage 9: GitHub Actions Monitoring */}
+        <section className="section" id="github">
+          <div className="section-heading">
+            <div>
+              <h2>GitHub Actions Monitoring</h2>
+              <p>Track CI pipeline executions from your GitHub repository</p>
+            </div>
+
+            <button
+              className="refresh-button"
+              onClick={handleGitHubSync}
+              disabled={githubSyncing}
+            >
+              <RefreshCw
+                size={16}
+                className={githubSyncing ? "spin" : ""}
+              />
+              {githubSyncing ? "Syncing..." : "Sync GitHub"}
+            </button>
+          </div>
+
+          {githubError && (
+            <div className="error-message">
+              <AlertCircle size={18} />
+              {githubError}
+            </div>
+          )}
+
+          <div className="stats-grid">
+            <article className="stat-card">
+              <div className="stat-top">
+                <span>Total Workflow Runs</span>
+                <GitBranch size={20} />
+              </div>
+              <div className="stat-value">{githubRuns.length}</div>
+              <p className="stat-description">Retrieved from GitHub</p>
+            </article>
+
+            <article className="stat-card">
+              <div className="stat-top">
+                <span>Successful Runs</span>
+                <CheckCircle2 size={20} />
+              </div>
+              <div className="stat-value">
+                {githubRuns.filter(
+                  (run) => run.conclusion === "success"
+                ).length}
+              </div>
+              <p className="stat-description">Completed successfully</p>
+            </article>
+
+            <article className="stat-card">
+              <div className="stat-top">
+                <span>Failed Runs</span>
+                <XCircle size={20} />
+              </div>
+              <div className="stat-value">
+                {githubRuns.filter(
+                  (run) =>
+                    run.conclusion === "failure" ||
+                    run.conclusion === "timed_out"
+                ).length}
+              </div>
+              <p className="stat-description">Unsuccessful executions</p>
+            </article>
+          </div>
+
+          <div className="panel">
+            <div className="deployment-table-wrapper">
+              <table className="deployment-table">
+                <thead>
+                  <tr>
+                    <th>Workflow</th>
+                    <th>Run</th>
+                    <th>Branch</th>
+                    <th>Event</th>
+                    <th>Status</th>
+                    <th>Created At</th>
+                    <th>GitHub</th>
+                  </tr>
+                </thead>
+
+                <tbody>
+                  {githubRuns.length > 0 ? (
+                    githubRuns.map((run) => (
+                      <tr key={run.id}>
+                        <td>
+                          <strong>{run.name}</strong>
+                        </td>
+
+                        <td>#{run.run_number}</td>
+
+                        <td>{run.branch || "—"}</td>
+
+                        <td>{run.event || "—"}</td>
+
+                        <td>
+                          <span
+                            className={`deployment-status ${run.status === "completed"
+                              ? run.conclusion === "success"
+                                ? "success"
+                                : run.conclusion === "failure" ||
+                                  run.conclusion === "timed_out"
+                                  ? "failed"
+                                  : "running"
+                              : "running"
+                              }`}
+                          >
+                            {run.status === "completed"
+                              ? run.conclusion || "Completed"
+                              : run.status}
+                          </span>
+                        </td>
+
+                        <td>
+                          {run.created_at
+                            ? formatDate(run.created_at)
+                            : "—"}
+                        </td>
+
+                        <td>
+                          {run.url ? (
+                            <a
+                              href={run.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="action-button start-action"
+                            >
+                              View Run <ExternalLink size={14} />
+                            </a>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  ) : (
+                    <tr>
+                      <td colSpan="7" className="empty-state">
+                        {githubLoading
+                          ? "Loading GitHub workflow runs..."
+                          : "No workflow runs found. Click Sync GitHub to retrieve them."}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            <p className="stat-description">
+              Repository: abhishek03gl/DeployMate ·
+              Stored in PostgreSQL
+            </p>
+          </div>
+        </section>
+
         <section className="section" id="monitoring">
           <div className="section-heading">
             <div>

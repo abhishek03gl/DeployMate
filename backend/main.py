@@ -1,4 +1,4 @@
-
+import json
 import time
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
@@ -15,7 +15,12 @@ from sqlalchemy.orm import Session
 from database import engine, Base, SessionLocal
 import models
 
-
+GITHUB_REPO_OWNER = "abhishek03gl"
+GITHUB_REPO_NAME = "DeployMate"
+GITHUB_API_URL = (
+    f"https://api.github.com/repos/{GITHUB_REPO_OWNER}/"
+    f"{GITHUB_REPO_NAME}/actions/runs?per_page=20"
+)
 app = FastAPI(
     title="DeployMate API",
     description="Intelligent Deployment Monitoring Platform",
@@ -23,7 +28,39 @@ app = FastAPI(
 )
 
 Base.metadata.create_all(bind=engine)
+def parse_github_datetime(value):
+    if not value:
+        return None
 
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def fetch_github_workflow_runs():
+    request = Request(
+        GITHUB_API_URL,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "DeployMate",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+
+    try:
+        with urlopen(request, timeout=15) as response:
+            data = json.loads(response.read().decode("utf-8"))
+            return data.get("workflow_runs", [])
+
+    except HTTPError as error:
+        raise HTTPException(
+            status_code=error.code,
+            detail=f"GitHub API error: {error.reason}",
+        )
+
+    except URLError:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to connect to GitHub. Please try again.",
+        )
 
 app.add_middleware(
     CORSMiddleware,
@@ -681,4 +718,87 @@ def resolve_alert(
     return {
         "message": "Alert resolved successfully",
         "alert": alert_data(alert)
+    }
+
+@app.post("/api/github/sync")
+def sync_github_workflow_runs(db: Session = Depends(get_db)):
+    workflow_runs = fetch_github_workflow_runs()
+
+    synced_count = 0
+
+    for run in workflow_runs:
+        run_id = str(run["id"])
+
+        workflow_run = (
+            db.query(models.GitHubWorkflowRun)
+            .filter(models.GitHubWorkflowRun.id == run_id)
+            .first()
+        )
+
+        if not workflow_run:
+            workflow_run = models.GitHubWorkflowRun(id=run_id)
+            db.add(workflow_run)
+
+        workflow_run.name = (
+            run.get("name") or run.get("display_title") or "GitHub Actions"
+        )
+        workflow_run.run_number = run["run_number"]
+        workflow_run.workflow_id = (
+            str(run["workflow_id"]) if run.get("workflow_id") else None
+        )
+        workflow_run.head_branch = run.get("head_branch")
+        workflow_run.head_sha = run.get("head_sha")
+        workflow_run.event = run.get("event")
+        workflow_run.status = run.get("status") or "unknown"
+        workflow_run.conclusion = run.get("conclusion")
+        workflow_run.html_url = run.get("html_url")
+        workflow_run.created_at = parse_github_datetime(run.get("created_at"))
+        workflow_run.updated_at = parse_github_datetime(run.get("updated_at"))
+        workflow_run.run_started_at = parse_github_datetime(
+            run.get("run_started_at")
+        )
+        workflow_run.fetched_at = datetime.now(timezone.utc)
+
+        synced_count += 1
+
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to save GitHub workflow runs.",
+        )
+
+    return {
+        "message": "GitHub workflow runs synchronized successfully",
+        "synced_count": synced_count,
+    }
+
+
+@app.get("/api/github/workflow-runs")
+def get_github_workflow_runs(db: Session = Depends(get_db)):
+    workflow_runs = (
+        db.query(models.GitHubWorkflowRun)
+        .order_by(models.GitHubWorkflowRun.created_at.desc())
+        .all()
+    )
+
+    return {
+        "total": len(workflow_runs),
+        "workflow_runs": [
+            {
+                "id": run.id,
+                "name": run.name,
+                "run_number": run.run_number,
+                "branch": run.head_branch,
+                "event": run.event,
+                "status": run.status,
+                "conclusion": run.conclusion,
+                "url": run.html_url,
+                "created_at": run.created_at,
+                "updated_at": run.updated_at,
+            }
+            for run in workflow_runs
+        ],
     }

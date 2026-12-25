@@ -54,3 +54,24 @@ class Alert(Base):
     status = Column(String(30), nullable=False, default="Active")
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     resolved_at = Column(DateTime(timezone=True), nullable=True)
+
+class GitHubWorkflowRun(Base):
+    __tablename__ = "github_workflow_runs"
+
+    id = Column(String, primary_key=True)
+    name = Column(String(200), nullable=False)
+    run_number = Column(Integer, nullable=False)
+    workflow_id = Column(String, nullable=True)
+    head_branch = Column(String(200), nullable=True)
+    head_sha = Column(String(100), nullable=True)
+    event = Column(String(100), nullable=True)
+    status = Column(String(50), nullable=False)
+    conclusion = Column(String(50), nullable=True)
+    html_url = Column(String(1000), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=True)
+    updated_at = Column(DateTime(timezone=True), nullable=True)
+    run_started_at = Column(DateTime(timezone=True), nullable=True)
+    fetched_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc)
+    )
