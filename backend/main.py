@@ -98,6 +98,10 @@ class DeploymentCreate(BaseModel):
 
 class DeploymentResult(BaseModel):
     status: Literal["Success", "Failed"]
+    failure_reason: str | None = Field(
+        default=None,
+        max_length=2000
+    )
 
 
 class MonitorCreate(BaseModel):
@@ -353,13 +357,13 @@ def start_deployment(
     }
 
 
+
 @app.post("/api/deployments/{deployment_id}/complete")
 def complete_deployment(
     deployment_id: str,
     result: DeploymentResult,
     db: Session = Depends(get_db)
 ):
-
     deployment = db.query(models.Deployment).filter(
         models.Deployment.id == deployment_id
     ).first()
@@ -380,11 +384,35 @@ def complete_deployment(
     deployment.completed_at = datetime.now(timezone.utc)
 
     if result.status == "Failed":
+        failure_reason = (
+            result.failure_reason
+            or "No specific failure details were provided."
+        )
+
+        analysis_result = analyze_deployment_failure(
+            failure_reason,
+            deployment.environment
+        )
+
+        new_analysis = models.DeploymentAnalysis(
+            deployment_id=deployment.id,
+            failure_reason=failure_reason,
+            root_cause=analysis_result["root_cause"],
+            severity=analysis_result["severity"],
+            recommendation=analysis_result["recommendation"],
+            analysis_type=analysis_result["analysis_type"]
+        )
+
+        db.add(new_analysis)
+
         create_alert(
             db,
             title="Deployment Failed",
-            message=f"Deployment of {deployment.project_name} failed in {deployment.environment}.",
-            severity="CRITICAL",
+            message=(
+                f"Deployment of {deployment.project_name} failed. "
+                f"Likely cause: {analysis_result['root_cause']}"
+            ),
+            severity=analysis_result["severity"],
             source="Deployment",
             source_id=deployment.id
         )
@@ -398,6 +426,53 @@ def complete_deployment(
     }
 
 
+# ==========================================
+# STAGE 10 - DEPLOYMENT FAILURE ANALYSIS API
+# ==========================================
+
+@app.get("/api/deployments/{deployment_id}/analysis")
+def get_deployment_analysis(
+    deployment_id: str,
+    db: Session = Depends(get_db)
+):
+    deployment = db.query(models.Deployment).filter(
+        models.Deployment.id == deployment_id
+    ).first()
+
+    if not deployment:
+        raise HTTPException(
+            status_code=404,
+            detail="Deployment not found."
+        )
+
+    analysis = (
+        db.query(models.DeploymentAnalysis)
+        .filter(
+            models.DeploymentAnalysis.deployment_id == deployment_id
+        )
+        .order_by(
+            models.DeploymentAnalysis.created_at.desc()
+        )
+        .first()
+    )
+
+    if not analysis:
+        raise HTTPException(
+            status_code=404,
+            detail="No failure analysis found for this deployment."
+        )
+
+    return {
+        "deployment_id": analysis.deployment_id,
+        "project_name": deployment.project_name,
+        "environment": deployment.environment,
+        "failure_reason": analysis.failure_reason,
+        "root_cause": analysis.root_cause,
+        "severity": analysis.severity,
+        "recommendation": analysis.recommendation,
+        "analysis_type": analysis.analysis_type,
+        "created_at": analysis.created_at
+    }
 # ==========================================
 # STAGE 5 - APPLICATION HEALTH MONITORING
 # ==========================================
@@ -638,6 +713,120 @@ def get_log(
 
     return log_data(log)
 
+# ==========================================
+# STAGE 10 - FAILURE DIAGNOSIS ENGINE
+# ==========================================
+
+def analyze_deployment_failure(failure_reason, environment):
+    reason = failure_reason.lower()
+
+    # Database-related failures
+    if any(word in reason for word in [
+        "database", "postgres", "sql",
+        "connection refused", "authentication failed"
+    ]):
+        root_cause = (
+            "The application may be unable to establish "
+            "a connection with its database."
+        )
+
+        recommendation = (
+            "Verify the database URL and credentials. "
+            "Ensure the database server is running and "
+            "accessible from the application."
+        )
+
+    # Dependency-related failures
+    elif any(word in reason for word in [
+        "module not found", "no module named",
+        "dependency", "package not found",
+        "import error"
+    ]):
+        root_cause = (
+            "A required application dependency may be "
+            "missing or incorrectly configured."
+        )
+
+        recommendation = (
+            "Check the dependency configuration file, "
+            "install the missing packages, and verify "
+            "the application environment."
+        )
+
+    # Environment and configuration failures
+    elif any(word in reason for word in [
+        "environment variable", "missing secret",
+        "configuration", "config error",
+        "api key", "secret"
+    ]):
+        root_cause = (
+            "A required environment variable, secret, "
+            "or configuration value may be missing."
+        )
+
+        recommendation = (
+            "Verify all required environment variables "
+            "and secrets. Check that the deployment "
+            "environment has the correct configuration."
+        )
+
+    # Network-related failures
+    elif any(word in reason for word in [
+        "timeout", "timed out", "network",
+        "dns", "unreachable", "connection reset"
+    ]):
+        root_cause = (
+            "The deployment may have encountered a "
+            "network connectivity issue or timeout."
+        )
+
+        recommendation = (
+            "Check network connectivity, DNS settings, "
+            "firewall rules, and service availability. "
+            "Review timeout configuration."
+        )
+
+    # Build and testing failures
+    elif any(word in reason for word in [
+        "build failed", "syntax error",
+        "compilation", "test failed",
+        "lint error"
+    ]):
+        root_cause = (
+            "The application may contain a build, "
+            "compilation, or automated testing error."
+        )
+
+        recommendation = (
+            "Review the build and test logs. Fix the "
+            "reported errors and rerun the CI pipeline."
+        )
+
+    # Unknown failures
+    else:
+        root_cause = (
+            "The exact failure cause could not be "
+            "identified from the supplied error details."
+        )
+
+        recommendation = (
+            "Review the deployment logs, inspect the "
+            "application configuration, and identify "
+            "the first error reported during deployment."
+        )
+
+    severity = (
+        "CRITICAL"
+        if environment == "Production"
+        else "HIGH"
+    )
+
+    return {
+        "root_cause": root_cause,
+        "recommendation": recommendation,
+        "severity": severity,
+        "analysis_type": "Rule-Based"
+    }
 
 # ==========================================
 # STAGE 7 - ALERT MANAGEMENT

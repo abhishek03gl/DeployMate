@@ -1,5 +1,14 @@
 
-from sqlalchemy import Column, String, Integer, Float, Text, DateTime, JSON
+from sqlalchemy import (
+    Column,
+    String,
+    Integer,
+    Float,
+    Text,
+    DateTime,
+    JSON,
+    ForeignKey,
+)
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -55,6 +64,7 @@ class Alert(Base):
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     resolved_at = Column(DateTime(timezone=True), nullable=True)
 
+
 class GitHubWorkflowRun(Base):
     __tablename__ = "github_workflow_runs"
 
@@ -72,6 +82,34 @@ class GitHubWorkflowRun(Base):
     updated_at = Column(DateTime(timezone=True), nullable=True)
     run_started_at = Column(DateTime(timezone=True), nullable=True)
     fetched_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc)
+    )
+
+
+# ==========================================
+# STAGE 10 - DEPLOYMENT FAILURE ANALYSIS
+# ==========================================
+
+class DeploymentAnalysis(Base):
+    __tablename__ = "deployment_analyses"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid4()))
+
+    deployment_id = Column(
+        String,
+        ForeignKey("deployments.id"),
+        nullable=False,
+        index=True
+    )
+
+    failure_reason = Column(Text, nullable=False)
+    root_cause = Column(Text, nullable=False)
+    severity = Column(String(30), nullable=False)
+    recommendation = Column(Text, nullable=False)
+    analysis_type = Column(String(50), nullable=False, default="Rule-Based")
+
+    created_at = Column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc)
     )

@@ -1,0 +1,278 @@
+import pytest
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+import main
+import models
+from database import Base
+
+
+TEST_DATABASE_URL = "sqlite://"
+
+test_engine = create_engine(
+    TEST_DATABASE_URL,
+    connect_args={"check_same_thread": False},
+    poolclass=StaticPool,
+)
+
+TestingSessionLocal = sessionmaker(
+    autocommit=False,
+    autoflush=False,
+    bind=test_engine,
+)
+
+
+@pytest.fixture
+def client():
+    Base.metadata.create_all(bind=test_engine)
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    main.app.dependency_overrides[main.get_db] = override_get_db
+
+    with TestClient(main.app) as test_client:
+        yield test_client
+
+    main.app.dependency_overrides.clear()
+    Base.metadata.drop_all(bind=test_engine)
+
+
+def test_root_endpoint(client):
+    response = client.get("/")
+    assert response.status_code == 200
+
+
+def test_dashboard_endpoint(client):
+    response = client.get("/api/dashboard")
+    assert response.status_code == 200
+
+
+def test_get_deployments(client):
+    response = client.get("/api/deployments")
+    assert response.status_code == 200
+    assert "deployments" in response.json()
+
+
+def test_get_monitors(client):
+    response = client.get("/api/monitors")
+    assert response.status_code == 200
+    assert "monitors" in response.json()
+
+
+def test_get_logs(client):
+    response = client.get("/api/logs")
+    assert response.status_code == 200
+    assert "logs" in response.json()
+
+
+def test_get_alerts(client):
+    response = client.get("/api/alerts")
+    assert response.status_code == 200
+    assert "alerts" in response.json()
+
+
+def test_github_workflow_runs(client):
+    response = client.get("/api/github/workflow-runs")
+    assert response.status_code == 200
+    assert "workflow_runs" in response.json()
+# ==========================================
+# STAGE 10 - FAILURE ANALYSIS TESTS
+# ==========================================
+
+def test_database_failure_analysis():
+    result = main.analyze_deployment_failure(
+        "PostgreSQL database connection refused",
+        "Development"
+    )
+
+    assert result["severity"] == "HIGH"
+    assert result["analysis_type"] == "Rule-Based"
+    assert "database" in result["root_cause"].lower()
+
+
+def test_dependency_failure_analysis():
+    result = main.analyze_deployment_failure(
+        "Module not found: requests",
+        "Development"
+    )
+
+    assert "dependency" in result["root_cause"].lower()
+    assert result["severity"] == "HIGH"
+
+
+def test_network_failure_analysis():
+    result = main.analyze_deployment_failure(
+        "Network connection timeout",
+        "Development"
+    )
+
+    assert "network" in result["root_cause"].lower()
+
+
+def test_build_failure_analysis():
+    result = main.analyze_deployment_failure(
+        "Build failed due to syntax error",
+        "Development"
+    )
+
+    assert "build" in result["root_cause"].lower()
+
+
+def test_configuration_failure_analysis():
+    result = main.analyze_deployment_failure(
+        "Missing environment variable",
+        "Development"
+    )
+
+    assert "environment variable" in result["root_cause"].lower()
+
+
+def test_unknown_failure_analysis():
+    result = main.analyze_deployment_failure(
+        "Something unexpected happened",
+        "Development"
+    )
+
+    assert "could not be identified" in result["root_cause"].lower()
+
+
+def test_production_failure_is_critical():
+    result = main.analyze_deployment_failure(
+        "PostgreSQL connection refused",
+        "Production"
+    )
+
+    assert result["severity"] == "CRITICAL"
+    
+# ==========================================
+# DEPLOYMENT LIFECYCLE API TESTS
+# ==========================================
+
+def create_test_deployment(client, environment="Development"):
+    response = client.post(
+        "/api/deployments",
+        json={
+            "project_name": "Automated Test Project",
+            "environment": environment,
+            "version": "1.0.0"
+        }
+    )
+
+    assert response.status_code == 201
+    return response.json()["deployment"]["id"]
+
+
+def test_deployment_creation(client):
+    response = client.post(
+        "/api/deployments",
+        json={
+            "project_name": "Lifecycle Test",
+            "environment": "Development",
+            "version": "1.0.0"
+        }
+    )
+
+    assert response.status_code == 201
+    assert response.json()["deployment"]["status"] == "Queued"
+
+
+def test_deployment_start(client):
+    deployment_id = create_test_deployment(client)
+
+    response = client.post(
+        f"/api/deployments/{deployment_id}/start"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["deployment"]["status"] == "Running"
+
+
+def test_successful_deployment_completion(client):
+    deployment_id = create_test_deployment(client)
+
+    client.post(f"/api/deployments/{deployment_id}/start")
+
+    response = client.post(
+        f"/api/deployments/{deployment_id}/complete",
+        json={"status": "Success"}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["deployment"]["status"] == "Success"
+
+
+def test_failed_deployment_creates_analysis(client):
+    deployment_id = create_test_deployment(client, "Development")
+
+    client.post(f"/api/deployments/{deployment_id}/start")
+
+    response = client.post(
+        f"/api/deployments/{deployment_id}/complete",
+        json={
+            "status": "Failed",
+            "failure_reason": "PostgreSQL database connection refused"
+        }
+    )
+
+    assert response.status_code == 200
+    assert response.json()["deployment"]["status"] == "Failed"
+
+    analysis_response = client.get(
+        f"/api/deployments/{deployment_id}/analysis"
+    )
+
+    assert analysis_response.status_code == 200
+
+    analysis = analysis_response.json()
+
+    assert analysis["severity"] == "HIGH"
+    assert analysis["analysis_type"] == "Rule-Based"
+    assert "database" in analysis["root_cause"].lower()
+
+
+def test_production_failure_creates_critical_analysis(client):
+    deployment_id = create_test_deployment(client, "Production")
+
+    client.post(f"/api/deployments/{deployment_id}/start")
+
+    client.post(
+        f"/api/deployments/{deployment_id}/complete",
+        json={
+            "status": "Failed",
+            "failure_reason": "Database connection refused"
+        }
+    )
+
+    response = client.get(
+        f"/api/deployments/{deployment_id}/analysis"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["severity"] == "CRITICAL"
+
+
+def test_invalid_deployment_returns_404(client):
+    response = client.get(
+        "/api/deployments/invalid-deployment-id"
+    )
+
+    assert response.status_code == 404
+
+
+def test_queued_deployment_cannot_be_completed(client):
+    deployment_id = create_test_deployment(client)
+
+    response = client.post(
+        f"/api/deployments/{deployment_id}/complete",
+        json={"status": "Success"}
+    )
+
+    assert response.status_code == 409

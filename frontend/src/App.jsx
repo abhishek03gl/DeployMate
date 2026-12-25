@@ -31,6 +31,9 @@ function App() {
   const [githubSyncing, setGithubSyncing] = useState(false);
   const [githubError, setGithubError] = useState("");
   const [alertLoading, setAlertLoading] = useState("");
+  const [analysis, setAnalysis] = useState(null);
+  const [analysisLoading, setAnalysisLoading] = useState("");
+  const [analysisError, setAnalysisError] = useState("");
   const [logLevel, setLogLevel] = useState("ALL");
   const [logSearch, setLogSearch] = useState("");
   const [monitorLoading, setMonitorLoading] = useState("");
@@ -295,7 +298,31 @@ function App() {
       setActionLoading("");
     }
   }
+  async function handleViewAnalysis(deploymentId) {
+    try {
+      setAnalysisLoading(deploymentId);
+      setAnalysisError("");
+      setAnalysis(null);
 
+      const response = await fetch(
+        `${API_URL}/api/deployments/${deploymentId}/analysis`
+      );
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          result.detail || "Unable to retrieve failure analysis."
+        );
+      }
+
+      setAnalysis(result);
+    } catch (err) {
+      setAnalysisError(err.message);
+    } finally {
+      setAnalysisLoading("");
+    }
+  }
   async function handleMonitorCheck(monitorId) {
     try {
       setMonitorLoading(monitorId);
@@ -736,12 +763,29 @@ function App() {
                             </>
                           )}
 
-                          {(deployment.status === "Success" ||
-                            deployment.status === "Failed") && (
+                          {deployment.status === "Success" && (
+                            <span className="completed-label">
+                              Completed
+                            </span>
+                          )}
+
+                          {deployment.status === "Failed" && (
+                            <>
                               <span className="completed-label">
-                                Completed
+                                Failed
                               </span>
-                            )}
+
+                              <button
+                                className="action-button failure-action"
+                                disabled={analysisLoading === deployment.id}
+                                onClick={() => handleViewAnalysis(deployment.id)}
+                              >
+                                {analysisLoading === deployment.id
+                                  ? "Analyzing..."
+                                  : "View Analysis"}
+                              </button>
+                            </>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -759,6 +803,81 @@ function App() {
               </tbody>
             </table>
           </div>
+                    {/* Stage 10: Deployment Failure Analysis */}
+          {analysisError && (
+            <div className="error-message">
+              <AlertCircle size={18} />
+              {analysisError}
+            </div>
+          )}
+
+          {analysis && (
+            <div className="panel failure-analysis-panel">
+              <div className="panel-heading">
+                <div>
+                  <h2>Deployment Failure Analysis</h2>
+                  <p>
+                    Diagnosis for {analysis.project_name}
+                  </p>
+                </div>
+
+                <AlertCircle size={24} />
+              </div>
+
+              <div className="stats-grid">
+                <article className="stat-card">
+                  <div className="stat-top">
+                    <span>Environment</span>
+                  </div>
+                  <div className="stat-value">
+                    {analysis.environment}
+                  </div>
+                </article>
+
+                <article className="stat-card">
+                  <div className="stat-top">
+                    <span>Severity</span>
+                  </div>
+                  <div className="stat-value">
+                    {analysis.severity}
+                  </div>
+                </article>
+
+                <article className="stat-card">
+                  <div className="stat-top">
+                    <span>Analysis Type</span>
+                  </div>
+                  <div className="stat-value">
+                    {analysis.analysis_type}
+                  </div>
+                </article>
+              </div>
+
+              <div className="health-details">
+                <div>
+                  <span>Failure Reason</span>
+                  <strong>{analysis.failure_reason}</strong>
+                </div>
+
+                <div>
+                  <span>Identified Root Cause</span>
+                  <strong>{analysis.root_cause}</strong>
+                </div>
+
+                <div>
+                  <span>Recommended Solution</span>
+                  <strong>{analysis.recommendation}</strong>
+                </div>
+              </div>
+
+              <button
+                className="refresh-button"
+                onClick={() => setAnalysis(null)}
+              >
+                Close Analysis
+              </button>
+            </div>
+          )}
         </section>
 
 
