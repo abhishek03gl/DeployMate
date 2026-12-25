@@ -1,0 +1,56 @@
+
+from sqlalchemy import Column, String, Integer, Float, Text, DateTime, JSON
+from datetime import datetime, timezone
+from uuid import uuid4
+
+from database import Base
+
+
+class Deployment(Base):
+    __tablename__ = "deployments"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid4()))
+    project_name = Column(String(150), nullable=False)
+    environment = Column(String(50), nullable=False)
+    version = Column(String(30), nullable=False)
+    status = Column(String(30), nullable=False, default="Queued")
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    started_at = Column(DateTime(timezone=True), nullable=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class Monitor(Base):
+    __tablename__ = "monitors"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid4()))
+    name = Column(String(150), nullable=False)
+    url = Column(String(1000), nullable=False)
+    status = Column(String(30), nullable=False, default="Not Checked")
+    response_time_ms = Column(Float, nullable=True)
+    status_code = Column(Integer, nullable=True)
+    last_checked = Column(DateTime(timezone=True), nullable=True)
+    history = Column(JSON, nullable=False, default=list)
+
+
+class Log(Base):
+    __tablename__ = "logs"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid4()))
+    application = Column(String(100), nullable=False)
+    level = Column(String(20), nullable=False)
+    message = Column(Text, nullable=False)
+    timestamp = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class Alert(Base):
+    __tablename__ = "alerts"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid4()))
+    title = Column(String(200), nullable=False)
+    message = Column(Text, nullable=False)
+    severity = Column(String(30), nullable=False)
+    source = Column(String(50), nullable=False)
+    source_id = Column(String, nullable=True)
+    status = Column(String(30), nullable=False, default="Active")
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    resolved_at = Column(DateTime(timezone=True), nullable=True)

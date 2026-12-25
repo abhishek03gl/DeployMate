@@ -1,0 +1,684 @@
+
+import time
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from datetime import datetime, timezone
+from typing import Literal
+from uuid import uuid4
+
+from fastapi import FastAPI, HTTPException, Depends
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from database import engine, Base, SessionLocal
+import models
+
+
+app = FastAPI(
+    title="DeployMate API",
+    description="Intelligent Deployment Monitoring Platform",
+    version="1.0.0"
+)
+
+Base.metadata.create_all(bind=engine)
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://localhost:5174"
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ==========================================
+# DATABASE SESSION
+# ==========================================
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+# ==========================================
+# PYDANTIC MODELS
+# ==========================================
+
+class DeploymentCreate(BaseModel):
+    project_name: str = Field(min_length=2, max_length=100)
+    environment: Literal["Development", "Staging", "Production"]
+    version: str = Field(min_length=1, max_length=30)
+
+
+class DeploymentResult(BaseModel):
+    status: Literal["Success", "Failed"]
+
+
+class MonitorCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    url: str = Field(min_length=8, max_length=500)
+
+
+class LogCreate(BaseModel):
+    application: str = Field(min_length=2, max_length=100)
+    level: Literal["INFO", "WARNING", "ERROR"]
+    message: str = Field(min_length=1, max_length=2000)
+
+
+# ==========================================
+# SERIALIZATION HELPERS
+# ==========================================
+
+def deployment_data(deployment):
+    return {
+        "id": deployment.id,
+        "project_name": deployment.project_name,
+        "environment": deployment.environment,
+        "version": deployment.version,
+        "status": deployment.status,
+        "created_at": deployment.created_at,
+        "started_at": deployment.started_at,
+        "completed_at": deployment.completed_at
+    }
+
+
+def monitor_data(monitor):
+    return {
+        "id": monitor.id,
+        "name": monitor.name,
+        "url": monitor.url,
+        "status": monitor.status,
+        "response_time_ms": monitor.response_time_ms,
+        "status_code": monitor.status_code,
+        "last_checked": monitor.last_checked,
+        "history": monitor.history or []
+    }
+
+
+def log_data(log):
+    return {
+        "id": log.id,
+        "application": log.application,
+        "level": log.level,
+        "message": log.message,
+        "timestamp": log.timestamp
+    }
+
+
+def alert_data(alert):
+    return {
+        "id": alert.id,
+        "title": alert.title,
+        "message": alert.message,
+        "severity": alert.severity,
+        "source": alert.source,
+        "source_id": alert.source_id,
+        "status": alert.status,
+        "created_at": alert.created_at,
+        "resolved_at": alert.resolved_at
+    }
+
+
+# ==========================================
+# STAGE 7 - ALERT MANAGEMENT
+# ==========================================
+
+def create_alert(db, title, message, severity, source, source_id):
+
+    new_alert = models.Alert(
+        id=str(uuid4()),
+        title=title,
+        message=message,
+        severity=severity,
+        source=source,
+        source_id=source_id,
+        status="Active",
+        created_at=datetime.now(timezone.utc),
+        resolved_at=None
+    )
+
+    db.add(new_alert)
+
+    return new_alert
+
+
+# ==========================================
+# HOME AND HEALTH
+# ==========================================
+
+@app.get("/")
+def home():
+    return {
+        "message": "Welcome to DeployMate API",
+        "status": "running"
+    }
+
+
+@app.get("/api/health")
+def health_check():
+    return {
+        "application": "DeployMate",
+        "status": "healthy",
+        "timestamp": datetime.now(timezone.utc)
+    }
+
+
+# ==========================================
+# DASHBOARD STATISTICS
+# ==========================================
+
+@app.get("/api/dashboard")
+def dashboard(db: Session = Depends(get_db)):
+
+    deployments = db.query(models.Deployment).all()
+
+    total = len(deployments)
+
+    successful = sum(
+        1 for d in deployments if d.status == "Success"
+    )
+
+    failed = sum(
+        1 for d in deployments if d.status == "Failed"
+    )
+
+    running = sum(
+        1 for d in deployments if d.status == "Running"
+    )
+
+    queued = sum(
+        1 for d in deployments if d.status == "Queued"
+    )
+
+    completed = successful + failed
+
+    success_rate = (
+        round((successful / completed) * 100, 1)
+        if completed > 0 else 0
+    )
+
+    return {
+        "total_deployments": total,
+        "successful_deployments": successful,
+        "failed_deployments": failed,
+        "running_deployments": running,
+        "queued_deployments": queued,
+        "success_rate": success_rate,
+        "active_services": 4
+    }
+
+
+# ==========================================
+# STAGE 2-4 - DEPLOYMENT MANAGEMENT
+# ==========================================
+
+@app.post("/api/deployments", status_code=201)
+def create_deployment(
+    deployment: DeploymentCreate,
+    db: Session = Depends(get_db)
+):
+
+    new_deployment = models.Deployment(
+        id=str(uuid4()),
+        project_name=deployment.project_name,
+        environment=deployment.environment,
+        version=deployment.version,
+        status="Queued",
+        created_at=datetime.now(timezone.utc)
+    )
+
+    db.add(new_deployment)
+    db.commit()
+    db.refresh(new_deployment)
+
+    return {
+        "message": "Deployment created successfully",
+        "deployment": deployment_data(new_deployment)
+    }
+
+
+@app.get("/api/deployments")
+def get_deployments(db: Session = Depends(get_db)):
+
+    deployments = (
+        db.query(models.Deployment)
+        .order_by(models.Deployment.created_at.desc())
+        .all()
+    )
+
+    return {
+        "total": len(deployments),
+        "deployments": [
+            deployment_data(d) for d in deployments
+        ]
+    }
+
+
+@app.get("/api/deployments/{deployment_id}")
+def get_deployment(
+    deployment_id: str,
+    db: Session = Depends(get_db)
+):
+
+    deployment = db.query(models.Deployment).filter(
+        models.Deployment.id == deployment_id
+    ).first()
+
+    if not deployment:
+        raise HTTPException(
+            status_code=404,
+            detail="Deployment not found"
+        )
+
+    return deployment_data(deployment)
+
+
+@app.post("/api/deployments/{deployment_id}/start")
+def start_deployment(
+    deployment_id: str,
+    db: Session = Depends(get_db)
+):
+
+    deployment = db.query(models.Deployment).filter(
+        models.Deployment.id == deployment_id
+    ).first()
+
+    if not deployment:
+        raise HTTPException(
+            status_code=404,
+            detail="Deployment not found"
+        )
+
+    if deployment.status != "Queued":
+        raise HTTPException(
+            status_code=409,
+            detail="Only queued deployments can be started."
+        )
+
+    deployment.status = "Running"
+    deployment.started_at = datetime.now(timezone.utc)
+
+    db.commit()
+    db.refresh(deployment)
+
+    return {
+        "message": "Deployment started successfully",
+        "deployment": deployment_data(deployment)
+    }
+
+
+@app.post("/api/deployments/{deployment_id}/complete")
+def complete_deployment(
+    deployment_id: str,
+    result: DeploymentResult,
+    db: Session = Depends(get_db)
+):
+
+    deployment = db.query(models.Deployment).filter(
+        models.Deployment.id == deployment_id
+    ).first()
+
+    if not deployment:
+        raise HTTPException(
+            status_code=404,
+            detail="Deployment not found"
+        )
+
+    if deployment.status != "Running":
+        raise HTTPException(
+            status_code=409,
+            detail="Only running deployments can be completed."
+        )
+
+    deployment.status = result.status
+    deployment.completed_at = datetime.now(timezone.utc)
+
+    if result.status == "Failed":
+        create_alert(
+            db,
+            title="Deployment Failed",
+            message=f"Deployment of {deployment.project_name} failed in {deployment.environment}.",
+            severity="CRITICAL",
+            source="Deployment",
+            source_id=deployment.id
+        )
+
+    db.commit()
+    db.refresh(deployment)
+
+    return {
+        "message": f"Deployment marked as {result.status}",
+        "deployment": deployment_data(deployment)
+    }
+
+
+# ==========================================
+# STAGE 5 - APPLICATION HEALTH MONITORING
+# ==========================================
+
+@app.post("/api/monitors", status_code=201)
+def create_monitor(
+    monitor: MonitorCreate,
+    db: Session = Depends(get_db)
+):
+
+    parsed_url = urlparse(monitor.url)
+
+    if parsed_url.scheme not in ["http", "https"] or not parsed_url.hostname:
+        raise HTTPException(
+            status_code=400,
+            detail="Please provide a valid HTTP or HTTPS URL."
+        )
+
+    new_monitor = models.Monitor(
+        id=str(uuid4()),
+        name=monitor.name,
+        url=monitor.url,
+        status="Not Checked",
+        history=[]
+    )
+
+    db.add(new_monitor)
+    db.commit()
+    db.refresh(new_monitor)
+
+    return {
+        "message": "Application registered successfully",
+        "monitor": monitor_data(new_monitor)
+    }
+
+
+@app.get("/api/monitors")
+def get_monitors(db: Session = Depends(get_db)):
+
+    monitors = db.query(models.Monitor).all()
+
+    return {
+        "total": len(monitors),
+        "monitors": [
+            monitor_data(m) for m in monitors
+        ]
+    }
+
+
+@app.post("/api/monitors/{monitor_id}/check")
+def check_monitor(
+    monitor_id: str,
+    db: Session = Depends(get_db)
+):
+
+    monitor = db.query(models.Monitor).filter(
+        models.Monitor.id == monitor_id
+    ).first()
+
+    if not monitor:
+        raise HTTPException(
+            status_code=404,
+            detail="Monitored application not found"
+        )
+
+    start_time = time.perf_counter()
+    status_code = None
+    error_message = None
+
+    try:
+        request = Request(
+            monitor.url,
+            headers={"User-Agent": "DeployMate-Monitor/1.0"},
+            method="GET"
+        )
+
+        with urlopen(request, timeout=5) as response:
+            status_code = response.status
+
+    except HTTPError as error:
+        status_code = error.code
+        error_message = f"HTTP error: {error.code}"
+
+    except (URLError, TimeoutError, OSError) as error:
+        error_message = str(error)
+
+    response_time = round(
+        (time.perf_counter() - start_time) * 1000, 2
+    )
+
+    is_online = (
+        status_code is not None
+        and 200 <= status_code < 400
+    )
+
+    current_status = "Online" if is_online else "Offline"
+    previous_status = monitor.status
+
+    if current_status == "Offline" and previous_status != "Offline":
+        create_alert(
+            db,
+            title="Application Offline",
+            message=f"{monitor.name} is offline. Error: {error_message or 'Application returned an unsuccessful HTTP status.'}",
+            severity="CRITICAL",
+            source="Monitor",
+            source_id=monitor.id
+        )
+
+    checked_at = datetime.now(timezone.utc)
+
+    check_result = {
+        "status": current_status,
+        "response_time_ms": response_time,
+        "status_code": status_code,
+        "checked_at": checked_at.isoformat(),
+        "error": error_message
+    }
+
+    monitor.status = current_status
+    monitor.response_time_ms = response_time
+    monitor.status_code = status_code
+    monitor.last_checked = checked_at
+
+    history = list(monitor.history or [])
+    history.append(check_result)
+    monitor.history = history
+
+    db.commit()
+
+    return {
+        "message": "Health check completed",
+        "result": check_result
+    }
+
+
+@app.get("/api/monitors/{monitor_id}/history")
+def get_monitor_history(
+    monitor_id: str,
+    db: Session = Depends(get_db)
+):
+
+    monitor = db.query(models.Monitor).filter(
+        models.Monitor.id == monitor_id
+    ).first()
+
+    if not monitor:
+        raise HTTPException(
+            status_code=404,
+            detail="Monitored application not found"
+        )
+
+    return {
+        "application": monitor.name,
+        "history": monitor.history or []
+    }
+
+
+# ==========================================
+# STAGE 6 - LOG MANAGEMENT
+# ==========================================
+
+@app.post("/api/logs", status_code=201)
+def create_log(
+    log: LogCreate,
+    db: Session = Depends(get_db)
+):
+
+    new_log = models.Log(
+        id=str(uuid4()),
+        application=log.application,
+        level=log.level,
+        message=log.message,
+        timestamp=datetime.now(timezone.utc)
+    )
+
+    db.add(new_log)
+    db.commit()
+    db.refresh(new_log)
+
+    return {
+        "message": "Log created successfully",
+        "log": log_data(new_log)
+    }
+
+
+@app.get("/api/logs")
+def get_logs(
+    level: str = None,
+    application: str = None,
+    search: str = None,
+    db: Session = Depends(get_db)
+):
+
+    query = db.query(models.Log)
+
+    if level:
+        query = query.filter(
+            models.Log.level == level.upper()
+        )
+
+    if application:
+        query = query.filter(
+            models.Log.application.ilike(f"%{application}%")
+        )
+
+    if search:
+        query = query.filter(
+            models.Log.message.ilike(f"%{search}%")
+        )
+
+    filtered_logs = (
+        query.order_by(models.Log.timestamp.desc()).all()
+    )
+
+    return {
+        "total": len(filtered_logs),
+        "logs": [
+            log_data(log) for log in filtered_logs
+        ]
+    }
+
+
+@app.get("/api/logs/{log_id}")
+def get_log(
+    log_id: str,
+    db: Session = Depends(get_db)
+):
+
+    log = db.query(models.Log).filter(
+        models.Log.id == log_id
+    ).first()
+
+    if not log:
+        raise HTTPException(
+            status_code=404,
+            detail="Log not found"
+        )
+
+    return log_data(log)
+
+
+# ==========================================
+# STAGE 7 - ALERT MANAGEMENT
+# ==========================================
+
+@app.get("/api/alerts")
+def get_alerts(db: Session = Depends(get_db)):
+
+    alerts = (
+        db.query(models.Alert)
+        .order_by(models.Alert.created_at.desc())
+        .all()
+    )
+
+    return {
+        "total": len(alerts),
+        "active": sum(
+            1 for alert in alerts
+            if alert.status == "Active"
+        ),
+        "resolved": sum(
+            1 for alert in alerts
+            if alert.status == "Resolved"
+        ),
+        "alerts": [
+            alert_data(alert) for alert in alerts
+        ]
+    }
+
+
+@app.get("/api/alerts/{alert_id}")
+def get_alert(
+    alert_id: str,
+    db: Session = Depends(get_db)
+):
+
+    alert = db.query(models.Alert).filter(
+        models.Alert.id == alert_id
+    ).first()
+
+    if not alert:
+        raise HTTPException(
+            status_code=404,
+            detail="Alert not found"
+        )
+
+    return alert_data(alert)
+
+
+@app.post("/api/alerts/{alert_id}/resolve")
+def resolve_alert(
+    alert_id: str,
+    db: Session = Depends(get_db)
+):
+
+    alert = db.query(models.Alert).filter(
+        models.Alert.id == alert_id
+    ).first()
+
+    if not alert:
+        raise HTTPException(
+            status_code=404,
+            detail="Alert not found"
+        )
+
+    if alert.status == "Resolved":
+        raise HTTPException(
+            status_code=409,
+            detail="Alert is already resolved."
+        )
+
+    alert.status = "Resolved"
+    alert.resolved_at = datetime.now(timezone.utc)
+
+    db.commit()
+    db.refresh(alert)
+
+    return {
+        "message": "Alert resolved successfully",
+        "alert": alert_data(alert)
+    }
