@@ -65,9 +65,10 @@ def fetch_github_workflow_runs():
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "http://localhost:5173",
-        "http://localhost:5174"
-    ],
+    "http://localhost:5173",
+    "http://localhost:5174",
+    "https://deploymate-kappa.vercel.app"
+],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
