@@ -160,6 +160,7 @@ cd backend
 Run all automated tests:
 
 ```powershell
+py -m pip install -r requirements-test.txt
 py -m pytest -v
 ```
 

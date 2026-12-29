@@ -102,55 +102,6 @@ function App() {
   }
 
   async function fetchDashboard() {
-    async function fetchGitHubWorkflowRuns() {
-      try {
-        setGithubLoading(true);
-        setGithubError("");
-
-        const response = await fetch(
-          `${API_URL}/api/github/workflow-runs`
-        );
-
-        if (!response.ok) {
-          throw new Error("Unable to retrieve GitHub workflow runs.");
-        }
-
-        const data = await response.json();
-        setGithubRuns(data.workflow_runs || []);
-      } catch (err) {
-        setGithubError(err.message);
-      } finally {
-        setGithubLoading(false);
-      }
-    }
-
-    async function handleGitHubSync() {
-      try {
-        setGithubSyncing(true);
-        setGithubError("");
-
-        const response = await fetch(
-          `${API_URL}/api/github/sync`,
-          { method: "POST" }
-        );
-
-        const result = await response.json();
-
-        if (!response.ok) {
-          throw new Error(result.detail || "GitHub synchronization failed.");
-        }
-
-        await fetchGitHubWorkflowRuns();
-
-        setFormMessage(
-          `GitHub synchronization successful! ${result.synced_count} workflow runs retrieved.`
-        );
-      } catch (err) {
-        setGithubError(err.message);
-      } finally {
-        setGithubSyncing(false);
-      }
-    }
     try {
       setError("");
       const [

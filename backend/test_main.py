@@ -276,3 +276,21 @@ def test_queued_deployment_cannot_be_completed(client):
     )
 
     assert response.status_code == 409
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1"])
+@pytest.mark.parametrize("port", [4173, 5173, 5174])
+def test_frontend_origins(client, host, port):
+    origin = f"http://{host}:{port}"
+    response = client.options("/api/deployments", headers={
+        "Origin": origin,
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type",
+    })
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == origin
+
+
+def test_unlisted_origin(client):
+    response = client.get("/api/health", headers={"Origin": "https://example.org"})
+    assert "access-control-allow-origin" not in response.headers

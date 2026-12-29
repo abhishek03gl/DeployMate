@@ -64,7 +64,7 @@ It integrates GitHub Actions workflow monitoring and uses PostgreSQL for persist
 | ORM | SQLAlchemy |
 | Database Driver | pg8000 |
 | API Integration | GitHub REST API |
-| Testing | Pytest, HTTPX |
+| Testing | Pytest, HTTPX2 |
 | CI/CD | GitHub Actions |
 | Frontend Hosting | Vercel |
 | Backend Hosting | Render |
@@ -207,6 +207,7 @@ Run the tests:
 
 ```bash
 cd backend
+py -m pip install -r requirements-test.txt
 py -m pytest -v
 ```
 
