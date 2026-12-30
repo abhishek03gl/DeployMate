@@ -280,6 +280,17 @@ Use the actual internal PostgreSQL connection URL supplied by Render, with the `
 
 Do not publish database credentials.
 
+Optional GitHub API authentication:
+
+```env
+GITHUB_TOKEN=<fine-grained-token-with-read-only-Actions-permission>
+```
+
+Set this in Render to raise the GitHub API rate limit for workflow-run syncs.
+The backend omits the `Authorization` header when the variable is unavailable,
+so local unauthenticated access continues to work. Never commit the actual token;
+use `backend/.env.example` as the configuration template.
+
 ## 13. Troubleshooting
 
 ### Backend does not start

@@ -1,4 +1,9 @@
+import json
+
 import pytest
+from urllib.error import HTTPError
+from urllib.request import Request
+from unittest.mock import Mock
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -83,6 +88,183 @@ def test_github_workflow_runs(client):
     response = client.get("/api/github/workflow-runs")
     assert response.status_code == 200
     assert "workflow_runs" in response.json()
+
+
+def test_github_request_uses_configured_token(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "unit-test-token")
+    response = Mock()
+    response.__enter__ = Mock(return_value=response)
+    response.__exit__ = Mock(return_value=False)
+    response.read.return_value = b'{"workflow_runs": []}'
+    opener = Mock()
+    opener.open.return_value = response
+    monkeypatch.setattr(main, "github_opener", opener)
+
+    assert main.fetch_github_workflow_runs() == []
+    request = opener.open.call_args.args[0]
+    assert request.get_header("Authorization") == "Bearer unit-test-token"
+
+
+def test_github_request_is_unauthenticated_without_token(monkeypatch):
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    response = Mock()
+    response.__enter__ = Mock(return_value=response)
+    response.__exit__ = Mock(return_value=False)
+    response.read.return_value = b'{"workflow_runs": []}'
+    opener = Mock()
+    opener.open.return_value = response
+    monkeypatch.setattr(main, "github_opener", opener)
+
+    assert main.fetch_github_workflow_runs() == []
+    request = opener.open.call_args.args[0]
+    assert request.get_header("Authorization") is None
+
+
+def test_github_rate_limit_error_is_actionable(monkeypatch):
+    error = HTTPError(
+        main.GITHUB_API_URL,
+        403,
+        "Forbidden",
+        {"X-RateLimit-Remaining": "0", "Retry-After": "60"},
+        Mock(read=Mock(return_value=b'{"message":"API rate limit exceeded"}')),
+    )
+    opener = Mock()
+    opener.open.side_effect = error
+    monkeypatch.setattr(main, "github_opener", opener)
+
+    with pytest.raises(main.HTTPException) as raised:
+        main.fetch_github_workflow_runs()
+
+    assert raised.value.status_code == 429
+    assert "rate limit" in raised.value.detail.lower()
+    assert raised.value.headers["Retry-After"] == "60"
+
+
+def test_github_authentication_error_does_not_expose_token(monkeypatch):
+    token = "unit-test-token"
+    monkeypatch.setenv("GITHUB_TOKEN", token)
+    error = HTTPError(
+        main.GITHUB_API_URL,
+        401,
+        "Unauthorized",
+        {},
+        Mock(read=Mock(return_value=b'{"message":"Bad credentials"}')),
+    )
+    opener = Mock()
+    opener.open.side_effect = error
+    monkeypatch.setattr(main, "github_opener", opener)
+
+    with pytest.raises(main.HTTPException) as raised:
+        main.fetch_github_workflow_runs()
+
+    assert raised.value.status_code == 502
+    assert token not in raised.value.detail
+    assert "authentication failed" in raised.value.detail.lower()
+
+
+def github_http_error(status, headers=None, message="", body=None):
+    response_body = (
+        body
+        if isinstance(body, bytes)
+        else json.dumps(body or {"message": message}).encode("utf-8")
+    )
+    return HTTPError(
+        main.GITHUB_API_URL,
+        status,
+        "Forbidden",
+        headers or {},
+        Mock(read=Mock(return_value=response_body)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("headers", "message"),
+    [
+        ({}, "API rate limit exceeded"),
+        ({"X-RateLimit-Remaining": "0"}, "API rate limit exceeded"),
+        ({"Retry-After": "30", "X-RateLimit-Remaining": "10"}, "You have exceeded a secondary rate limit"),
+    ],
+)
+def test_github_primary_and_secondary_rate_limits_are_429(
+    monkeypatch, headers, message
+):
+    opener = Mock()
+    opener.open.side_effect = github_http_error(403, headers, message)
+    monkeypatch.setattr(main, "github_opener", opener)
+
+    with pytest.raises(main.HTTPException) as raised:
+        main.fetch_github_workflow_runs()
+
+    assert raised.value.status_code == 429
+    assert "rate limit" in raised.value.detail.lower()
+
+
+def test_github_insufficient_permissions_are_actionable_without_leaking_token(
+    monkeypatch,
+):
+    token = "secret-permission-token"
+    monkeypatch.setenv("GITHUB_TOKEN", token)
+    opener = Mock()
+    opener.open.side_effect = github_http_error(
+        403, message="Resource not accessible by personal access token"
+    )
+    monkeypatch.setattr(main, "github_opener", opener)
+
+    with pytest.raises(main.HTTPException) as raised:
+        main.fetch_github_workflow_runs()
+
+    assert raised.value.status_code == 502
+    assert "permission" in raised.value.detail.lower()
+    assert token not in repr(raised.value)
+
+
+def test_github_ordinary_403_is_not_misclassified_as_rate_limit(monkeypatch):
+    opener = Mock()
+    opener.open.side_effect = github_http_error(
+        403, headers={"X-RateLimit-Remaining": "12"}, message="Forbidden"
+    )
+    monkeypatch.setattr(main, "github_opener", opener)
+
+    with pytest.raises(main.HTTPException) as raised:
+        main.fetch_github_workflow_runs()
+
+    assert raised.value.status_code == 502
+    assert raised.value.detail == "GitHub denied access to workflow runs."
+
+
+def test_github_cross_host_redirect_is_rejected_before_forwarding_token():
+    token = "secret-redirect-token"
+    request = Request(
+        main.GITHUB_API_URL,
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    handler = main._TrustedGitHubRedirectHandler()
+
+    with pytest.raises(HTTPError) as raised:
+        handler.redirect_request(
+            request,
+            Mock(),
+            302,
+            "Found",
+            {},
+            "https://attacker.example/collect",
+        )
+
+    assert token not in str(raised.value)
+    assert token not in repr(raised.value)
+
+
+def test_github_api_error_response_does_not_expose_token(client, monkeypatch):
+    token = "secret-api-response-token"
+    monkeypatch.setenv("GITHUB_TOKEN", token)
+    opener = Mock()
+    opener.open.side_effect = github_http_error(401, message="Bad credentials")
+    monkeypatch.setattr(main, "github_opener", opener)
+
+    response = client.post("/api/github/sync")
+
+    assert response.status_code == 502
+    assert token not in response.text
 # ==========================================
 # STAGE 10 - FAILURE ANALYSIS TESTS
 # ==========================================

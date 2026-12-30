@@ -1,6 +1,7 @@
 import json
+import os
 import time
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from datetime import datetime, timezone
@@ -21,6 +22,34 @@ GITHUB_API_URL = (
     f"https://api.github.com/repos/{GITHUB_REPO_OWNER}/"
     f"{GITHUB_REPO_NAME}/actions/runs?per_page=20"
 )
+GITHUB_API_ORIGIN = "https://api.github.com"
+
+
+def _is_trusted_github_url(url):
+    parsed_url = urlparse(url)
+    return (
+        parsed_url.scheme == "https"
+        and f"{parsed_url.scheme}://{parsed_url.netloc}" == GITHUB_API_ORIGIN
+    )
+
+
+class _TrustedGitHubRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(
+        self, req, fp, code, msg, headers, newurl
+    ):
+        if not _is_trusted_github_url(newurl):
+            raise HTTPError(
+                newurl,
+                code,
+                "Refusing redirect to an untrusted GitHub API host",
+                headers,
+                fp,
+            )
+
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+github_opener = build_opener(_TrustedGitHubRedirectHandler())
 app = FastAPI(
     title="DeployMate API",
     description="Intelligent Deployment Monitoring Platform",
@@ -36,24 +65,110 @@ def parse_github_datetime(value):
 
 
 def fetch_github_workflow_runs():
-    request = Request(
-        GITHUB_API_URL,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "DeployMate",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-    )
+    github_token = os.getenv("GITHUB_TOKEN", "").strip()
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "DeployMate",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+    # Preserve unauthenticated access for local development without a token.
+    if github_token:
+        headers["Authorization"] = f"Bearer {github_token}"
+
+    if not _is_trusted_github_url(GITHUB_API_URL):
+        raise HTTPException(
+            status_code=502,
+            detail="GitHub API configuration is not trusted.",
+        )
+
+    request = Request(GITHUB_API_URL, headers=headers)
 
     try:
-        with urlopen(request, timeout=15) as response:
+        with github_opener.open(request, timeout=15) as response:
             data = json.loads(response.read().decode("utf-8"))
             return data.get("workflow_runs", [])
 
     except HTTPError as error:
+        error_headers = error.headers or {}
+        rate_limit_remaining = error_headers.get("X-RateLimit-Remaining")
+        response_body = ""
+        try:
+            response_body = error.read().decode("utf-8", errors="replace")
+        except (AttributeError, OSError, TypeError):
+            pass
+
+        try:
+            payload = json.loads(response_body)
+        except (TypeError, ValueError):
+            payload = None
+        github_message = payload.get("message") if isinstance(payload, dict) else None
+
+        is_rate_limited = (
+            error.code == 429
+            or (
+                error.code == 403
+                and (
+                    rate_limit_remaining == "0"
+                    or error_headers.get("Retry-After")
+                    or (
+                        isinstance(github_message, str)
+                        and "rate limit" in github_message.lower()
+                    )
+                )
+            )
+        )
+        if is_rate_limited:
+            response_headers = {}
+            retry_after = error.headers.get("Retry-After")
+            if (
+                isinstance(retry_after, str)
+                and retry_after.isascii()
+                and retry_after.isdecimal()
+            ):
+                response_headers["Retry-After"] = retry_after
+            raise HTTPException(
+                status_code=429,
+                detail="GitHub API rate limit exceeded. Please try again later.",
+                headers=response_headers or None,
+            )
+
+        if error.code == 401:
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    "GitHub authentication failed. Check that GITHUB_TOKEN "
+                    "is valid and has access to the repository."
+                ),
+            )
+
+        if error.code == 403:
+            if isinstance(github_message, str) and any(
+                phrase in github_message.lower()
+                for phrase in (
+                    "resource not accessible",
+                    "insufficient permission",
+                    "permission to access",
+                )
+            ):
+                raise HTTPException(
+                    status_code=502,
+                    detail=(
+                        "GitHub token does not have permission to read "
+                        "workflow runs."
+                    ),
+                )
+
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    "GitHub denied access to workflow runs."
+                ),
+            )
+
         raise HTTPException(
-            status_code=error.code,
-            detail=f"GitHub API error: {error.reason}",
+            status_code=502,
+            detail=f"GitHub API request failed (HTTP {error.code}).",
         )
 
     except URLError:

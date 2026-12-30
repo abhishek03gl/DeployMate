@@ -173,6 +173,14 @@ The integration supports:
 - Retrieving synchronized workflow records.
 - Displaying workflow status and conclusions.
 
+GitHub API requests use the optional `GITHUB_TOKEN` environment variable when it
+is configured. A fine-grained token with read-only Actions permission is suitable
+for the workflow-runs endpoint and helps avoid unauthenticated API rate limits.
+When the variable is absent, requests remain unauthenticated for local or public
+repository access. Rate-limit responses are returned as HTTP 429 with a safe,
+actionable message; authentication and permission failures are reported without
+exposing the token or upstream response details.
+
 The integration monitors CI workflow executions. It does not itself execute application deployments to Vercel or Render.
 
 ### 6.6 Deployment Failure Analysis
@@ -378,7 +386,7 @@ Sensitive environment configuration is kept outside the Git repository.
 
 The project follows basic configuration and security practices:
 
-- Environment variables are used for database configuration.
+- Environment variables are used for database and optional GitHub API configuration.
 - `.env` files are excluded from Git.
 - `.env.example` provides a configuration template.
 - Production environment variables are configured through hosting dashboards.

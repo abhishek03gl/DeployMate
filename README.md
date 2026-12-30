@@ -41,6 +41,8 @@ It integrates GitHub Actions workflow monitoring and uses PostgreSQL for persist
 - Synchronize workflow information.
 - Track workflow status and conclusions.
 - View GitHub Actions execution history.
+- Use the optional `GITHUB_TOKEN` environment variable to avoid GitHub API rate limits.
+- Fall back to unauthenticated GitHub requests when `GITHUB_TOKEN` is unavailable.
 
 ### 6. Deployment Failure Analysis
 - Analyze deployment failure reasons using rule-based diagnosis.
@@ -233,6 +235,11 @@ The pipeline runs on pushes and pull requests targeting the `main` branch.
 | PostgreSQL | Render |
 
 Production environment variables are configured through the hosting platforms rather than committed to Git.
+
+For the backend, configure `GITHUB_TOKEN` in Render with a fine-grained personal
+access token scoped to this repository and read-only Actions permissions. This
+variable is optional for local development. Never put a real token in
+`backend/.env.example` or commit it to the repository.
 
 ## Future Enhancements
 
