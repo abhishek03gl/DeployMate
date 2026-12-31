@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   CheckCircle2,
@@ -17,11 +17,9 @@ import {
 
 import "./App.css";
 
-import {
-  API_URL,
-  createDashboardRecovery,
-  fetchWithTimeout,
-} from "./api";
+import { createDashboardRecovery, githubWorkflowUrl } from "./api";
+import AuthBoundary from "./AuthBoundary";
+import { sessionRequests } from "./auth";
 
 const connectionLabels = {
   checking: ["Checking", "Checking backend connection."],
@@ -31,7 +29,7 @@ const connectionLabels = {
   disconnected: ["Disconnected", "Backend connection could not be restored."],
 };
 
-function App() {
+function Dashboard({ session, onLogout, onSessionLoss }) {
   const [dashboard, setDashboard] = useState(null);
   const [health, setHealth] = useState(null);
   const [deployments, setDeployments] = useState([]);
@@ -49,6 +47,7 @@ function App() {
   const [logLevel, setLogLevel] = useState("ALL");
   const [logSearch, setLogSearch] = useState("");
   const [monitorLoading, setMonitorLoading] = useState("");
+  const [addingMonitor, setAddingMonitor] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [showForm, setShowForm] = useState(false);
@@ -59,13 +58,19 @@ function App() {
   const [retryInfo, setRetryInfo] = useState(null);
   const recovery = useRef(null);
   const githubRequest = useRef(null);
+  const analysisRequest = useRef(null);
+  const { read, request } = useMemo(() => sessionRequests({
+    csrf: session.csrf_token,
+    signal: session.signal,
+    onLoss: onSessionLoss,
+  }), [session, onSessionLoss]);
   const [formData, setFormData] = useState({
     project_name: "",
     environment: "Development",
     version: "v1.0.0",
   });
 
-  async function fetchGitHubWorkflowRuns() {
+  const fetchGitHubWorkflowRuns = useCallback(async function () {
     if (!recovery.current) return;
 
     githubRequest.current?.abort();
@@ -75,13 +80,13 @@ function App() {
       setGithubLoading(true);
       setGithubError("");
 
-      const data = await fetchWithTimeout(
-        `${API_URL}/api/github/workflow-runs`,
+      const data = await request(
+        "/api/github/workflow-runs",
         { signal: controller.signal }
       );
 
       if (githubRequest.current === controller) {
-        setGithubRuns(data.workflow_runs || []);
+        setGithubRuns((data.workflow_runs || []).map((run) => ({ ...run, url: githubWorkflowUrl(run.url) })));
       }
     } catch {
       if (githubRequest.current === controller) {
@@ -93,25 +98,17 @@ function App() {
         setGithubLoading(false);
       }
     }
-  }
+  }, [request]);
 
   async function handleGitHubSync() {
     try {
       setGithubSyncing(true);
       setGithubError("");
 
-      const response = await fetch(
-        `${API_URL}/api/github/sync`,
+      const result = await request(
+        "/api/github/sync",
         { method: "POST" }
       );
-
-      const result = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          result.detail || "GitHub synchronization failed."
-        );
-      }
 
       await fetchGitHubWorkflowRuns();
 
@@ -131,6 +128,7 @@ function App() {
 
   useEffect(() => {
     const connection = createDashboardRecovery({
+      request: read,
       onStart: () => {
         setLoading(true);
         setError("");
@@ -176,8 +174,10 @@ function App() {
       connection.dispose();
       githubRequest.current?.abort();
       githubRequest.current = null;
+      analysisRequest.current?.abort();
+      analysisRequest.current = null;
     };
-  }, []);
+  }, [fetchGitHubWorkflowRuns, read]);
 
   function handleInputChange(event) {
     const { name, value } = event.target;
@@ -195,23 +195,10 @@ function App() {
       setSubmitting(true);
       setFormMessage("");
 
-      const response = await fetch(`${API_URL}/api/deployments`, {
+      await request("/api/deployments", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(formData),
+        body: formData,
       });
-
-      const result = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          result.detail
-            ? JSON.stringify(result.detail)
-            : "Unable to create deployment."
-        );
-      }
 
       setFormMessage("Deployment created successfully!");
 
@@ -237,26 +224,13 @@ function App() {
 
       const url =
         action === "start"
-          ? `${API_URL}/api/deployments/${deploymentId}/start`
-          : `${API_URL}/api/deployments/${deploymentId}/complete`;
+          ? `/api/deployments/${deploymentId}/start`
+          : `/api/deployments/${deploymentId}/complete`;
 
-      const response = await fetch(url, {
+      const result = await request(url, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        ...(action === "start"
-          ? {}
-          : {
-            body: JSON.stringify({ status }),
-          }),
+        body: action === "start" ? undefined : { status },
       });
-
-      const result = await response.json();
-
-      if (!response.ok) {
-        throw new Error(result.detail || "Deployment action failed.");
-      }
 
       setFormMessage(result.message);
       await refreshDashboard({ afterMutation: true });
@@ -267,28 +241,26 @@ function App() {
     }
   }
   async function handleViewAnalysis(deploymentId) {
+    analysisRequest.current?.abort();
+    const controller = new AbortController();
+    analysisRequest.current = controller;
     try {
       setAnalysisLoading(deploymentId);
       setAnalysisError("");
       setAnalysis(null);
 
-      const response = await fetch(
-        `${API_URL}/api/deployments/${deploymentId}/analysis`
+      const result = await request(
+        `/api/deployments/${deploymentId}/analysis`,
+        { signal: controller.signal }
       );
-
-      const result = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          result.detail || "Unable to retrieve failure analysis."
-        );
-      }
-
-      setAnalysis(result);
+      if (analysisRequest.current === controller) setAnalysis(result);
     } catch (err) {
-      setAnalysisError(err.message);
+      if (analysisRequest.current === controller && err.name !== "AbortError") setAnalysisError(err.message);
     } finally {
-      setAnalysisLoading("");
+      if (analysisRequest.current === controller) {
+        analysisRequest.current = null;
+        setAnalysisLoading("");
+      }
     }
   }
   async function handleMonitorCheck(monitorId) {
@@ -296,16 +268,10 @@ function App() {
       setMonitorLoading(monitorId);
       setFormMessage("");
 
-      const response = await fetch(
-        `${API_URL}/api/monitors/${monitorId}/check`,
+      const result = await request(
+        `/api/monitors/${monitorId}/check`,
         { method: "POST" }
       );
-
-      const result = await response.json();
-
-      if (!response.ok) {
-        throw new Error(result.detail || "Health check failed.");
-      }
 
       setFormMessage(
         `Health check completed: ${result.result.status} (${result.result.response_time_ms} ms)`
@@ -317,23 +283,33 @@ function App() {
       setMonitorLoading("");
     }
   }
+
+  async function handleRegisterMonitor(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    setAddingMonitor(true);
+    try {
+      await request("/api/monitors", { method: "POST", body: Object.fromEntries(new FormData(form)) });
+      form.reset();
+      setFormMessage("Monitor registered successfully.");
+      await refreshDashboard({ afterMutation: true });
+    } catch (error) {
+      if (error.name !== "AbortError") setFormMessage(error.message);
+    } finally {
+      setAddingMonitor(false);
+    }
+  }
   async function handleResolveAlert(alertId) {
     try {
       setAlertLoading(alertId);
       setFormMessage("");
 
-      const response = await fetch(
-        `${API_URL}/api/alerts/${alertId}/resolve`,
+      await request(
+        `/api/alerts/${alertId}/resolve`,
         {
           method: "POST",
         }
       );
-
-      const result = await response.json();
-
-      if (!response.ok) {
-        throw new Error(result.detail || "Unable to resolve alert.");
-      }
 
       setFormMessage("Alert resolved successfully!");
       await refreshDashboard({ afterMutation: true });
@@ -438,6 +414,11 @@ function App() {
         </nav>
 
         <div className="sidebar-bottom">
+          <div className="owner-profile">
+            <strong>{session.user.name}</strong>
+            <span>{session.user.email}</span>
+            <button type="button" className="refresh-button" onClick={onLogout}>Sign out</button>
+          </div>
           <div className="sidebar-status">
             <span className="status-dot"></span>
             Monitoring workspace
@@ -1039,6 +1020,13 @@ function App() {
               Refresh monitors
             </button>
           </div>
+          <form className="monitor-registration panel" onSubmit={handleRegisterMonitor}>
+            <label>Monitor name <input name="name" minLength={2} maxLength={100} required /></label>
+            <label>Approved service URL <input name="url" type="url" maxLength={500} required /></label>
+            <button className="refresh-button" type="submit" disabled={addingMonitor}>
+              {addingMonitor ? "Registering…" : "Register monitor"}
+            </button>
+          </form>
 
           {monitors.length > 0 ? (
             <div className="stats-grid">
@@ -1091,7 +1079,7 @@ function App() {
           ) : (
             <article className="panel">
               <p>No applications are registered for monitoring yet.</p>
-              <p>Register one using POST /api/monitors in the FastAPI Swagger page.</p>
+              <p>Register an approved destination to begin monitoring it.</p>
             </article>
           )}
         </section>
@@ -1453,4 +1441,6 @@ function App() {
   );
 }
 
-export default App;
+export default function App() {
+  return <AuthBoundary Dashboard={Dashboard} />;
+}

@@ -8,10 +8,19 @@ It integrates GitHub Actions workflow monitoring and uses PostgreSQL for persist
 
 - **Frontend:** https://deploymate-kappa.vercel.app
 - **Backend API:** https://deploymate-api.onrender.com
-- **API Documentation:** https://deploymate-api.onrender.com/docs
+- **Public API health:** https://deploymate-api.onrender.com/api/health
 - **GitHub Repository:** https://github.com/abhishek03gl/DeployMate
 
 ## Features
+
+### Private dashboard
+
+Stage 14 requires the owner to sign in. The operator issues a one-time invitation
+for the owner's email. Passwords use Argon2id, and PostgreSQL stores revocable
+sessions with a fixed eight-hour lifetime. The browser uses a same-origin API
+and receives a host-only, HttpOnly session cookie. Dashboard data clears on
+sign-out or session expiry. Monitor checks are restricted to approved public
+hosts.
 
 ### 1. Deployment Management
 - Create and manage deployments.
@@ -185,15 +194,17 @@ DATABASE_URL=postgresql+pg8000://username:password@localhost:5432/deploymate_db
 
 Replace the placeholders with your own database credentials.
 
-Start the backend:
+Configure the auth settings in `backend/.env` using `backend/.env.example` and
+the [setup guide](SETUP_AND_COMMANDS.md). Run the migration, issue the initial
+owner invitation from a private terminal, and start the backend:
 
-```bash
+```powershell
+py -m alembic upgrade head
+py -m auth_admin issue-invitation
 py -m uvicorn main:app --reload --port 8000
 ```
 
 Backend: http://127.0.0.1:8000
-
-API Documentation: http://127.0.0.1:8000/docs
 
 ### 3. Frontend Setup
 
@@ -212,11 +223,10 @@ npm run dev
 
 Frontend: http://localhost:5173
 
-For local development, the frontend defaults to the local backend URL. For production, configure:
-
-```env
-VITE_API_URL=https://deploymate-api.onrender.com
-```
+Set `AUTH_APP_ORIGIN` to the exact frontend origin. On local loopback HTTP, set
+`AUTH_COOKIE_SECURE` to false. Vite proxies relative `/api` requests to the
+loopback backend. `VITE_API_URL` can override that local proxy target. Production
+uses the rewrite in `frontend/vercel.json`.
 
 ## Automated Testing
 
@@ -235,6 +245,8 @@ cd ..\frontend
 npm ci
 npm test
 npm run build
+npx playwright install chromium
+npm run test:browser
 ```
 
 ## CI/CD Pipeline
@@ -242,12 +254,10 @@ npm run build
 DeployMate uses GitHub Actions to automate:
 
 - Backend dependency installation.
-- Backend import verification.
-- PostgreSQL-backed CI service setup.
-- Automated backend tests.
+- Backend, authentication, migration and concurrency tests with disposable PostgreSQL.
 - Frontend dependency installation.
 - Automated frontend recovery tests.
-- Frontend production build verification.
+- Frontend production build, lint and browser authentication tests.
 
 The pipeline runs on pushes and pull requests targeting the `main` branch.
 
@@ -260,6 +270,9 @@ The pipeline runs on pushes and pull requests targeting the `main` branch.
 | PostgreSQL | Render |
 
 Production environment variables are configured through the hosting platforms rather than committed to Git.
+See the [production rollout and rollback steps](SETUP_AND_COMMANDS.md#14-production-rollout-and-rollback)
+before deploying authentication. Keep a verified database backup and keep
+private routes protected during recovery or rollback.
 
 For the backend, configure `GITHUB_TOKEN` in Render with a fine-grained personal
 access token scoped to this repository and read-only Actions permissions. This

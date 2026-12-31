@@ -882,3 +882,88 @@ button {
     transition: none;
   }
 }
+
+.auth-layout {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.auth-panel {
+  width: min(100%, 440px);
+  display: grid;
+  gap: 16px;
+}
+
+.auth-panel h1, .auth-panel p {
+  margin: 0;
+}
+
+.auth-panel p, .auth-panel small, .owner-profile span {
+  color: #b6c2d5;
+}
+
+.auth-panel fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 16px;
+  min-inline-size: 0;
+}
+
+.auth-panel label, .auth-password {
+  display: grid;
+  gap: 6px;
+}
+
+.auth-panel input, .monitor-registration input {
+  min-width: 0;
+  padding: 11px 12px;
+  color: #ecf3ff;
+  background: #0b1629;
+  border: 1px solid #365074;
+  border-radius: 8px;
+  font: inherit;
+}
+
+.auth-panel :focus-visible {
+  outline: 2px solid #78adff;
+  outline-offset: 2px;
+}
+
+.auth-password-input {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}
+
+.auth-submit {
+  padding: 11px;
+}
+
+.owner-profile {
+  display: grid;
+  gap: 8px;
+  overflow-wrap: anywhere;
+  margin-bottom: 12px;
+}
+
+.owner-profile span {
+  font-size: 12px;
+}
+
+.monitor-registration {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: end;
+  margin-bottom: 16px;
+}
+
+.monitor-registration label {
+  display: grid;
+  gap: 6px;
+  flex: 1 1 200px;
+}

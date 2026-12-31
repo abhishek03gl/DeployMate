@@ -1,11 +1,20 @@
-const configuredApiUrl = import.meta.env?.VITE_API_URL;
-
-export const API_URL = (
-  configuredApiUrl || "http://127.0.0.1:8000"
-).replace(/\/+$/, "");
 export const REQUEST_TIMEOUT_MS = 15000;
 export const RETRY_DELAYS = [2000, 4000, 8000, 16000];
 export const MAX_BACKEND_ATTEMPTS = RETRY_DELAYS.length + 1;
+
+export function githubWorkflowUrl(value) {
+  if (typeof value !== "string") return null;
+  try {
+    const url = new URL(value);
+    if (url.origin === "https://github.com" && !url.username && !url.password &&
+        /^\/[\w.-]+\/[\w.-]+\/actions\/runs\/\d+\/?$/u.test(url.pathname)) {
+      return `${url.origin}${url.pathname}`;
+    }
+  } catch {
+    // Stored legacy URLs are untrusted.
+  }
+  return null;
+}
 
 export function createSingleFlight() {
   let active = null;
@@ -33,11 +42,11 @@ export function createSingleFlight() {
 }
 
 export class ApiError extends Error {
-  constructor(message, { status, cause } = {}) {
+  constructor(message, { status, detail } = {}) {
     super(message);
     this.name = "ApiError";
     this.status = status;
-    this.cause = cause;
+    this.detail = detail;
   }
 }
 
@@ -110,11 +119,24 @@ async function withTimeout(task, { signal, timeout = REQUEST_TIMEOUT_MS } = {}) 
   }
 }
 
-async function readJson(url, { signal }) {
-  const response = await fetch(url, { cache: "no-store", signal });
-  if (!response.ok) {
-    throw new ApiError(`HTTP ${response.status}`, { status: response.status });
+export async function requestJson(path, { signal, method = "GET", body, csrf } = {}) {
+  if (!path.startsWith("/api/") || new URL(path, "https://deploymate.invalid").origin !== "https://deploymate.invalid") {
+    throw new ApiError("Invalid API request path.");
   }
+  const headers = { Accept: "application/json" };
+  if (method !== "GET") headers["X-DeployMate-Request"] = "1";
+  if (csrf) headers["X-CSRF-Token"] = csrf;
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const response = await fetch(path, {
+    credentials: "same-origin", cache: "no-store", redirect: "error",
+    signal, method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const detail = await response.json().then((data) => data?.detail, () => undefined);
+    const message = typeof detail === "string" ? detail : detail?.message;
+    throw new ApiError(message || `HTTP ${response.status}`, { status: response.status, detail });
+  }
+  if (response.status === 204) return null;
   const data = await response.json();
   if (!data || typeof data !== "object" || Array.isArray(data)) {
     throw new ApiError("Unexpected backend response.");
@@ -123,15 +145,14 @@ async function readJson(url, { signal }) {
 }
 
 export function fetchWithTimeout(url, options = {}) {
-  const settings = typeof options === "number" ? { timeout: options } : options;
-  return withTimeout((signal) => readJson(url, { signal }), settings);
+  return withTimeout((signal) => requestJson(url, { ...options, signal }), options);
 }
 
 export async function waitForBackend({
   onAttempt = () => {},
   onRetry = () => {},
   signal,
-  request = readJson,
+  request = requestJson,
   sleepFn = wait,
   loadDashboard,
 } = {}) {
@@ -139,7 +160,7 @@ export async function waitForBackend({
     try {
       return await withTimeout(async (attemptSignal) => {
         onAttempt({ attempt, maxAttempts: MAX_BACKEND_ATTEMPTS });
-        const health = await request(`${API_URL}/api/health`, { signal: attemptSignal });
+        const health = await request("/api/health", { signal: attemptSignal });
         if (attemptSignal.aborted) throw createAbortError();
         return loadDashboard ? loadDashboard(health, attemptSignal) : health;
       }, { signal });
@@ -163,7 +184,7 @@ export function createDashboardRecovery({
   onRetry,
   onSuccess,
   onFailure,
-  request = readJson,
+  request = requestJson,
 }) {
   const gate = createSingleFlight();
   const lifetime = new AbortController();
@@ -172,7 +193,7 @@ export function createDashboardRecovery({
   async function loadDashboard(health, signal) {
     const resources = ["dashboard", "deployments", "monitors", "logs", "alerts"];
     const [dashboard, deployments, monitors, logs, alerts] = await Promise.all(
-      resources.map((resource) => request(`${API_URL}/api/${resource}`, { signal }))
+      resources.map((resource) => request(`/api/${resource}`, { signal }))
     );
     return { health, dashboard, deployments, monitors, logs, alerts };
   }

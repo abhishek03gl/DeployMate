@@ -204,7 +204,8 @@ and a successful retry resumes polling.
 
 This handles Render cold starts gracefully while Render takes its usual time
 to start the backend. If recovery keeps failing, check the Render service
-logs, verify `VITE_API_URL`, and confirm that CORS allows the frontend origin.
+logs and verify the same-origin API proxy. `VITE_API_URL` selects only a local
+loopback target.
 
 ### 6.7 Deployment Failure Analysis
 
@@ -284,6 +285,21 @@ Stores deployment failure analysis information, including:
 - Analysis type.
 - Creation timestamp.
 
+### 7.7 Authentication tables
+
+| Table | Purpose |
+|---|---|
+| `users` | Owner identity, unique normalized email, Argon2id password hash, creation timestamp, and account status |
+| `dashboard_owner` | Database-enforced singleton that links the one approved user to the dashboard |
+| `auth_invitations` | One-time email-bound invitation digests, expiration, and consumption |
+| `auth_sessions` | Opaque session digests, owner reference, CSRF value, creation, expiration, and revocation |
+| `auth_rate_limits` | Time-bounded shared and account-level counters for login and registration |
+
+Alembic verifies all legacy tables before adopting an existing schema. The
+first revision also supports an empty database. The second revision adds only
+authentication tables. Deployments, analyses, monitors, logs, alerts, and
+GitHub workflow records retain their existing IDs and contents.
+
 ## 8. Backend API Design
 
 The backend exposes REST API endpoints through FastAPI.
@@ -292,7 +308,11 @@ The API groups include:
 
 | API Group | Purpose |
 |---|---|
-| `/` | Backend health and root endpoint |
+| `GET /api/health` | Public liveness response |
+| `POST /api/auth/register` | Consume a valid invitation and create the initial owner |
+| `POST /api/auth/login` | Verify credentials and issue a new session |
+| `GET /api/auth/me` | Return the signed-in user's profile, session expiry, and CSRF value |
+| `POST /api/auth/logout` | Revoke the session and clear its cookie |
 | `/api/dashboard` | Dashboard statistics |
 | `/api/deployments` | Deployment management |
 | `/api/monitors` | Application health monitoring |
@@ -302,7 +322,10 @@ The API groups include:
 | `/api/github/workflow-runs` | Retrieve workflow run records |
 | `/api/deployments/{deployment_id}/analysis` | Retrieve deployment failure analysis |
 
-Interactive API documentation is available through Swagger UI at `/docs`.
+All project endpoints require the active owner, including reads. State-changing
+browser requests also require the expected origin and a CSRF token where a
+session exists. Missing credentials return `401`; denied access or invalid
+origin/CSRF returns `403`. Interactive API documentation is disabled.
 
 ## 9. Deployment Lifecycle
 
@@ -367,7 +390,8 @@ The test suite includes:
 - Deployment lifecycle tests.
 - Invalid operation tests.
 
-The backend test suite uses an isolated in-memory SQLite database. Run
+The backend test suite uses an isolated in-memory SQLite database for unit tests
+and disposable PostgreSQL databases for migration and concurrent registration tests. Run
 `python -m pytest -v` from `backend/` and `npm test` from `frontend/`.
 The frontend suite covers both automatic and manual recovery with mocked
 requests and controlled timers.
@@ -381,8 +405,7 @@ GitHub Actions automates backend and frontend validation.
 - Sets up Python.
 - Installs backend dependencies.
 - Starts a PostgreSQL service for CI.
-- Verifies backend imports.
-- Executes automated tests.
+- Executes backend, authentication, migration, and concurrency tests.
 
 ### Frontend CI
 
@@ -390,6 +413,7 @@ GitHub Actions automates backend and frontend validation.
 - Installs dependencies using npm.
 - Executes automated frontend tests.
 - Builds the production frontend.
+- Verifies lint and runs Playwright against a disposable backend through the same-origin preview proxy.
 
 The workflow runs on pushes and pull requests targeting `main`.
 
@@ -403,7 +427,11 @@ DeployMate is hosted using Vercel and Render.
 | FastAPI Backend | Render |
 | PostgreSQL Database | Render |
 
-The frontend communicates with the production backend using the `VITE_API_URL` environment variable.
+The browser uses relative `/api` paths. The Vercel rewrite forwards them to the
+fixed Render backend and disables rewrite caching. Private responses also
+carry `Cache-Control: no-store`. Production cookies are secure, host-only, and
+HttpOnly. They use SameSite=Lax and expire eight hours after login. The server
+enforces expiration and revocation even if a browser retains an old cookie.
 
 The backend uses the `DATABASE_URL` environment variable for database connectivity.
 
@@ -417,15 +445,23 @@ The project follows basic configuration and security practices:
 - `.env` files are excluded from Git.
 - `.env.example` provides a configuration template.
 - Production environment variables are configured through hosting dashboards.
-- CORS is configured to allow the frontend origins.
-- Database credentials are not hardcoded into application source files.
+- The same-origin proxy keeps session cookies independent of third-party cookie support.
+- PostgreSQL rate limits apply to the login and invitation registration routes.
+- Monitor checks require approved public hosts, validate the connected address,
+  keep TLS validation enabled, and never follow redirects. Existing disallowed
+  destinations retain their records and history but cannot be checked.
+- Password validation uses a local digest-only blocklist derived from the
+  [SecLists common-password corpus](https://github.com/danielmiessler/SecLists/blob/master/Passwords/Common-Credentials/xato-net-10-million-passwords-1000000.txt).
+  Session IDs and invitation codes are stored
+  only as digests. Authentication inputs are excluded from validation responses.
 
 ## 15. Current Limitations
 
 - Failure analysis is rule-based rather than powered by a machine learning or generative AI model.
 - Application monitoring currently focuses on URL availability checks.
 - GitHub integration retrieves workflow execution metadata rather than triggering workflows.
-- Advanced authentication and role-based access control are not currently implemented.
+- The dashboard supports one owner. Additional users, roles, self-service
+  account recovery, and multifactor authentication are outside this release.
 - Monitoring and notification capabilities can be expanded further.
 
 ## 16. Future Scope
@@ -434,7 +470,7 @@ Potential improvements include:
 
 1. Real-time monitoring and notifications.
 2. Advanced deployment analytics and visualizations.
-3. Authentication and role-based access control.
+3. Workspace membership and role-based access control.
 4. More detailed application performance monitoring.
 5. Integration with additional CI/CD platforms.
 6. Advanced failure classification and diagnosis.

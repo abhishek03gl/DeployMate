@@ -8,11 +8,61 @@ from sqlalchemy import (
     DateTime,
     JSON,
     ForeignKey,
+    Boolean,
+    CheckConstraint,
+    LargeBinary,
 )
 from datetime import datetime, timezone
 from uuid import uuid4
 
 from database import Base
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    name = Column(String(100), nullable=False)
+    email = Column(String(320), nullable=False, unique=True)
+    password_hash = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    active = Column(Boolean, nullable=False)
+
+
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+
+    digest = Column(LargeBinary(32), primary_key=True)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    csrf_token = Column(String(64), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    revoked_at = Column(DateTime(timezone=True))
+
+
+class AuthInvitation(Base):
+    __tablename__ = "auth_invitations"
+
+    digest = Column(LargeBinary(32), primary_key=True)
+    email = Column(String(320), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    consumed_at = Column(DateTime(timezone=True))
+
+
+class DashboardOwner(Base):
+    __tablename__ = "dashboard_owner"
+    __table_args__ = (CheckConstraint("slot = 1", name="ck_dashboard_owner_single_slot"),)
+
+    slot = Column(Integer, primary_key=True)
+    user_id = Column(String(36), ForeignKey("users.id"), nullable=False, unique=True)
+
+
+class AuthRateLimit(Base):
+    __tablename__ = "auth_rate_limits"
+
+    key = Column(String(100), primary_key=True)
+    count = Column(Integer, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
 
 
 class Deployment(Base):
