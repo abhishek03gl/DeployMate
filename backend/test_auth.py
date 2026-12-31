@@ -245,12 +245,17 @@ def test_credential_requests_bound_body_and_reject_duplicate_origin(auth_app):
 
 
 def test_login_rotates_cookie_and_revokes_previous_session(auth_app):
-    client, _ = auth_app
-    password = register(client, auth_app[1])
+    client, factory = auth_app
+    password = register(client, factory)
     assert login(client, password).status_code == 200
     previous = client.cookies.get("__Host-deploymate_session")
     assert login(client, password).status_code == 200
     assert bool(client.cookies.get("__Host-deploymate_session") != previous)
+    with factory() as db:
+        assert db.get(AuthSession, digest(previous)).revoked_at is not None
+    # Replace the cookie jar entry before replaying. A domainless cookie can
+    # coexist with the new host-only cookie, making the request ambiguous.
+    client.cookies.clear()
     client.cookies.set("__Host-deploymate_session", previous)
     assert client.get("/api/auth/me").status_code == 401
 
