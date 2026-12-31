@@ -44,13 +44,30 @@ It integrates GitHub Actions workflow monitoring and uses PostgreSQL for persist
 - Use the optional `GITHUB_TOKEN` environment variable to avoid GitHub API rate limits.
 - Fall back to unauthenticated GitHub requests when `GITHUB_TOKEN` is unavailable.
 
-### 6. Deployment Failure Analysis
+### 6. Backend Connection Recovery
+
+The frontend checks `/api/health` before loading dashboard data. A recovery
+cycle makes up to five attempts. Each attempt has a shared 15-second timeout
+for the health check and dashboard reads, with delays of 2, 4, 8, and 16 seconds
+between attempts. The full retry budget is 105 seconds. Only dashboard reads
+are retried automatically.
+
+The banner shows when the backend may be waking up and displays retry
+progress. Previously loaded data stays visible and is marked as potentially
+out of date. When automatic recovery stops, choose **Retry Connection** to
+start a new cycle. Normal 15-second polling resumes after recovery. If the
+problem persists, check the API URL, CORS, and the backend logs.
+
+This feature handles Render cold starts gracefully. Render still takes the
+same time to start the backend.
+
+### 7. Deployment Failure Analysis
 - Analyze deployment failure reasons using rule-based diagnosis.
 - Identify possible root causes.
 - Classify failure severity.
 - Provide actionable recommendations.
 
-### 7. Database Persistence
+### 8. Database Persistence
 - PostgreSQL integration using SQLAlchemy.
 - Persist deployments, monitors, logs, alerts and workflow information.
 - Retain application data across backend restarts.
@@ -130,7 +147,7 @@ DeployMate/
 Install the following:
 
 - Python
-- Node.js and npm
+- Node.js 22 and npm
 - PostgreSQL
 - Git
 
@@ -203,14 +220,21 @@ VITE_API_URL=https://deploymate-api.onrender.com
 
 ## Automated Testing
 
-The backend includes automated tests covering API endpoints, deployment lifecycle management and failure analysis.
+The backend tests cover API endpoints, deployment lifecycle management and
+failure analysis. The frontend tests use mocked requests and timers to cover
+recovery, stale data, cancellation and manual retry.
 
 Run the tests:
 
-```bash
+```powershell
 cd backend
 py -m pip install -r requirements-test.txt
 py -m pytest -v
+
+cd ..\frontend
+npm ci
+npm test
+npm run build
 ```
 
 ## CI/CD Pipeline
@@ -222,6 +246,7 @@ DeployMate uses GitHub Actions to automate:
 - PostgreSQL-backed CI service setup.
 - Automated backend tests.
 - Frontend dependency installation.
+- Automated frontend recovery tests.
 - Frontend production build verification.
 
 The pipeline runs on pushes and pull requests targeting the `main` branch.

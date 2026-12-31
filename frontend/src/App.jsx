@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Activity,
   CheckCircle2,
@@ -17,7 +17,19 @@ import {
 
 import "./App.css";
 
-const API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+import {
+  API_URL,
+  createDashboardRecovery,
+  fetchWithTimeout,
+} from "./api";
+
+const connectionLabels = {
+  checking: ["Checking", "Checking backend connection."],
+  waking: ["Connecting", "Backend may be waking up."],
+  reconnecting: ["Reconnecting", "Reconnecting automatically."],
+  connected: ["Connected", "FastAPI is responding successfully."],
+  disconnected: ["Disconnected", "Backend connection could not be restored."],
+};
 
 function App() {
   const [dashboard, setDashboard] = useState(null);
@@ -43,6 +55,10 @@ function App() {
   const [submitting, setSubmitting] = useState(false);
   const [formMessage, setFormMessage] = useState("");
   const [actionLoading, setActionLoading] = useState("");
+  const [connectionState, setConnectionState] = useState("checking");
+  const [retryInfo, setRetryInfo] = useState(null);
+  const recovery = useRef(null);
+  const githubRequest = useRef(null);
   const [formData, setFormData] = useState({
     project_name: "",
     environment: "Development",
@@ -50,24 +66,32 @@ function App() {
   });
 
   async function fetchGitHubWorkflowRuns() {
+    if (!recovery.current) return;
+
+    githubRequest.current?.abort();
+    const controller = new AbortController();
+    githubRequest.current = controller;
     try {
       setGithubLoading(true);
       setGithubError("");
 
-      const response = await fetch(
-        `${API_URL}/api/github/workflow-runs`
+      const data = await fetchWithTimeout(
+        `${API_URL}/api/github/workflow-runs`,
+        { signal: controller.signal }
       );
 
-      if (!response.ok) {
-        throw new Error("Unable to retrieve GitHub workflow runs.");
+      if (githubRequest.current === controller) {
+        setGithubRuns(data.workflow_runs || []);
       }
-
-      const data = await response.json();
-      setGithubRuns(data.workflow_runs || []);
-    } catch (err) {
-      setGithubError(err.message);
+    } catch {
+      if (githubRequest.current === controller) {
+        setGithubError("Unable to retrieve GitHub workflow runs.");
+      }
     } finally {
-      setGithubLoading(false);
+      if (githubRequest.current === controller) {
+        githubRequest.current = null;
+        setGithubLoading(false);
+      }
     }
   }
 
@@ -101,65 +125,58 @@ function App() {
     }
   }
 
-  async function fetchDashboard() {
-    try {
-      setError("");
-      const [
-        dashboardResponse,
-        healthResponse,
-        deploymentResponse,
-        monitorResponse,
-        logsResponse,
-        alertsResponse,
-      ] = await Promise.all([
-        fetch(`${API_URL}/api/dashboard`),
-        fetch(`${API_URL}/api/health`),
-        fetch(`${API_URL}/api/deployments`),
-        fetch(`${API_URL}/api/monitors`),
-        fetch(`${API_URL}/api/logs`),
-        fetch(`${API_URL}/api/alerts`),
-      ]);
-
-      if (
-        !dashboardResponse.ok ||
-        !healthResponse.ok ||
-        !deploymentResponse.ok ||
-        !monitorResponse.ok ||
-        !logsResponse.ok ||
-        !alertsResponse.ok
-      ) {
-        throw new Error("Backend returned an unsuccessful response.");
-      }
-
-      const dashboardData = await dashboardResponse.json();
-      const healthData = await healthResponse.json();
-      const deploymentData = await deploymentResponse.json();
-      const monitorData = await monitorResponse.json();
-      const logsData = await logsResponse.json();
-      const alertsData = await alertsResponse.json();
-
-      setDashboard(dashboardData);
-      setHealth(healthData);
-      setDeployments(deploymentData.deployments || []);
-      setMonitors(monitorData.monitors || []);
-      setLogs(logsData.logs || []);
-      setAlerts(alertsData.alerts || []);
-      await fetchGitHubWorkflowRuns();
-    } catch (err) {
-      setError(
-        "Unable to connect to the backend. Make sure FastAPI is running on port 8000."
-      );
-    } finally {
-      setLoading(false);
-    }
+  function refreshDashboard(options) {
+    return recovery.current?.refresh(options);
   }
 
   useEffect(() => {
-    fetchDashboard();
+    const connection = createDashboardRecovery({
+      onStart: () => {
+        setLoading(true);
+        setError("");
+        setRetryInfo(null);
+        setConnectionState((state) => state === "connected" ? state : "checking");
+      },
+      onAttempt: ({ attempt, maxAttempts }) => {
+        if (attempt > 1) setRetryInfo({ attempt, maxAttempts });
+      },
+      onRetry: ({ attempt, maxAttempts, delay }) => {
+        setConnectionState((state) =>
+          state === "connected" || state === "reconnecting" ? "reconnecting" : "waking"
+        );
+        setRetryInfo({ attempt: attempt + 1, maxAttempts, delay });
+      },
+      onSuccess: (snapshot) => {
+        setDashboard(snapshot.dashboard);
+        setHealth(snapshot.health);
+        setDeployments(snapshot.deployments.deployments || []);
+        setMonitors(snapshot.monitors.monitors || []);
+        setLogs(snapshot.logs.logs || []);
+        setAlerts(snapshot.alerts.alerts || []);
+        setConnectionState("connected");
+        setRetryInfo(null);
+        setLoading(false);
+        // GitHub reads have their own lifecycle and do not block recovery.
+        fetchGitHubWorkflowRuns();
+      },
+      onFailure: (failure) => {
+        setConnectionState("disconnected");
+        setRetryInfo(null);
+        setLoading(false);
+        setError(failure.status
+          ? `The backend returned HTTP ${failure.status}. Check the backend before retrying.`
+          : "Check that the backend is running and the API URL is correct, then retry.");
+      },
+    });
+    recovery.current = connection;
+    connection.refresh();
 
-    const interval = setInterval(fetchDashboard, 15000);
-
-    return () => clearInterval(interval);
+    return () => {
+      recovery.current = null;
+      connection.dispose();
+      githubRequest.current?.abort();
+      githubRequest.current = null;
+    };
   }, []);
 
   function handleInputChange(event) {
@@ -205,7 +222,7 @@ function App() {
       });
 
       setShowForm(false);
-      await fetchDashboard();
+      await refreshDashboard({ afterMutation: true });
     } catch (err) {
       setFormMessage(err.message);
     } finally {
@@ -242,7 +259,7 @@ function App() {
       }
 
       setFormMessage(result.message);
-      await fetchDashboard();
+      await refreshDashboard({ afterMutation: true });
     } catch (err) {
       setFormMessage(err.message);
     } finally {
@@ -293,7 +310,7 @@ function App() {
       setFormMessage(
         `Health check completed: ${result.result.status} (${result.result.response_time_ms} ms)`
       );
-      await fetchDashboard();
+      await refreshDashboard({ afterMutation: true });
     } catch (err) {
       setFormMessage(err.message);
     } finally {
@@ -319,7 +336,7 @@ function App() {
       }
 
       setFormMessage("Alert resolved successfully!");
-      await fetchDashboard();
+      await refreshDashboard({ afterMutation: true });
     } catch (err) {
       setFormMessage(err.message);
     } finally {
@@ -372,6 +389,10 @@ function App() {
   function getStatusClass(status) {
     return status.toLowerCase().replace(/\s+/g, "-");
   }
+
+  const [connectionBadge, connectionMessage] = connectionLabels[connectionState];
+  const showingStaleData = dashboard && connectionState !== "connected";
+  const healthIsCurrent = health && connectionState === "connected";
 
   return (
     <div className="app">
@@ -437,7 +458,7 @@ function App() {
 
           <button
             className="refresh-button"
-            onClick={fetchDashboard}
+            onClick={() => refreshDashboard()}
             disabled={loading}
           >
             <RefreshCw size={16} className={loading ? "spin" : ""} />
@@ -445,25 +466,42 @@ function App() {
           </button>
         </header>
 
-        <section className="connection-banner">
+        <section className={`connection-banner ${connectionState}`}>
           <div className="connection-info">
             <div className="connection-icon">
               <Server size={20} />
             </div>
             <div>
               <h3>Backend Connection</h3>
-              <p>
-                {health
-                  ? "FastAPI is responding successfully."
-                  : "Checking backend connection..."}
-              </p>
+              <div role="status">
+                <p>{connectionMessage}</p>
+                {retryInfo && (
+                  <span className="retry-progress">
+                    Attempt {retryInfo.attempt} of {retryInfo.maxAttempts}
+                    {retryInfo.delay ? ` starts in ${retryInfo.delay / 1000}s.` : " in progress."}
+                  </span>
+                )}
+                {showingStaleData && <p>Showing last loaded data. It may be out of date.</p>}
+              </div>
             </div>
           </div>
 
-          <span className={`connection-badge ${health ? "online" : "offline"}`}>
-            <span className="status-dot"></span>
-            {health ? "Connected" : loading ? "Checking" : "Disconnected"}
-          </span>
+          <div className="connection-actions">
+            <span className={`connection-badge ${connectionState}`} aria-hidden="true">
+              <span className="status-dot"></span>
+              {connectionBadge}
+            </span>
+            {connectionState === "disconnected" && (
+              <button
+                type="button"
+                className="refresh-button connection-retry-button"
+                onClick={() => refreshDashboard()}
+              >
+                <RefreshCw size={15} />
+                Retry Connection
+              </button>
+            )}
+          </div>
         </section>
 
         {error && (
@@ -996,7 +1034,7 @@ function App() {
               <h2>Application Health Monitoring</h2>
               <p>Live availability and response-time checks for registered applications</p>
             </div>
-            <button className="refresh-button" onClick={fetchDashboard}>
+            <button className="refresh-button" onClick={() => refreshDashboard()}>
               <RefreshCw size={16} />
               Refresh monitors
             </button>
@@ -1067,7 +1105,7 @@ function App() {
               <p>Monitor application events, warnings and errors</p>
             </div>
 
-            <button className="refresh-button" onClick={fetchDashboard}>
+            <button className="refresh-button" onClick={() => refreshDashboard()}>
               <RefreshCw size={16} />
               Refresh logs
             </button>
@@ -1205,7 +1243,7 @@ function App() {
               <p>Track deployment failures and application downtime</p>
             </div>
 
-            <button className="refresh-button" onClick={fetchDashboard}>
+            <button className="refresh-button" onClick={() => refreshDashboard()}>
               <RefreshCw size={16} />
               Refresh alerts
             </button>
@@ -1336,8 +1374,8 @@ function App() {
             </div>
 
             <div className="health-content">
-              <div className={`health-symbol ${health ? "healthy" : "unhealthy"}`}>
-                {health ? (
+              <div className={`health-symbol ${healthIsCurrent ? "healthy" : "unhealthy"}`}>
+                {healthIsCurrent ? (
                   <CheckCircle2 size={32} />
                 ) : (
                   <AlertCircle size={32} />
@@ -1353,7 +1391,7 @@ function App() {
                 <strong>{health?.application || "DeployMate"}</strong>
               </div>
               <div>
-                <span>API Status</span>
+                <span>{health && !healthIsCurrent ? "Last known API status" : "API Status"}</span>
                 <strong>{health?.status || "Unknown"}</strong>
               </div>
             </div>
@@ -1385,9 +1423,13 @@ function App() {
               </span>
               <div>
                 <strong>Automatic refresh</strong>
-                <p>Dashboard checks every 15 seconds</p>
+                <p>{connectionState === "disconnected"
+                  ? "Use Retry Connection to resume dashboard checks"
+                  : "Dashboard checks every 15 seconds while connected"}</p>
               </div>
-              <span className="activity-status">Active</span>
+              <span className="activity-status">
+                {connectionState === "disconnected" ? "Paused" : connectionBadge}
+              </span>
             </div>
 
             <div className="activity-item">
