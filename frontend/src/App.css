@@ -220,15 +220,15 @@ button {
   font-size: 12px;
 }
 
-.connection-badge.online {
+.connection-badge.connected {
   color: #4ade80;
 }
 
-.connection-badge.offline {
+.connection-badge.disconnected {
   color: #f87171;
 }
 
-.connection-badge.offline .status-dot {
+.connection-badge.disconnected .status-dot {
   background: #f87171;
 }
 
@@ -762,4 +762,123 @@ button {
 
 .deployment-table {
   min-width: 1150px;
+}
+
+/* Stage 13: Backend Connection Recovery */
+
+.connection-banner {
+  transition: border-color 0.3s ease,
+              background-color 0.3s ease;
+  gap: 16px;
+}
+
+.connection-icon {
+  flex-shrink: 0;
+}
+
+.connection-badge {
+  flex-shrink: 0;
+  font-weight: 600;
+}
+
+.connection-badge.checking,
+.connection-badge.waking,
+.connection-badge.reconnecting {
+  color: #fbbf24;
+}
+
+.connection-badge.checking .status-dot,
+.connection-badge.waking .status-dot,
+.connection-badge.reconnecting .status-dot {
+  background: #fbbf24;
+  animation: connection-pulse 1.5s ease-in-out infinite;
+}
+
+.connection-banner.checking,
+.connection-banner.waking,
+.connection-banner.reconnecting {
+  border-color: #785b24;
+  background: #211f24;
+}
+
+.connection-banner.connected {
+  border-color: #245540;
+}
+
+.connection-banner.disconnected {
+  border-color: #713640;
+}
+
+.connection-banner.waking .connection-icon,
+.connection-banner.reconnecting .connection-icon {
+  background: #49391d;
+  color: #fbbf24;
+}
+
+.connection-banner.disconnected .connection-icon {
+  background: #4a2029;
+  color: #f87171;
+}
+
+.connection-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.retry-progress {
+  display: block;
+  margin-top: 5px;
+  color: #fbbf24;
+  font-size: 12px;
+}
+
+.connection-retry-button {
+  padding: 8px 12px;
+  font-size: 12px;
+}
+
+.refresh-button:focus-visible {
+  outline: 2px solid #60a5fa;
+  outline-offset: 3px;
+}
+
+@keyframes connection-pulse {
+  0%, 100% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.4);
+  }
+
+  50% {
+    opacity: 0.5;
+    box-shadow: 0 0 0 5px rgba(251, 191, 36, 0);
+  }
+}
+
+@media (max-width: 600px) {
+  .connection-banner {
+    flex-wrap: wrap;
+    gap: 15px;
+  }
+
+  .connection-info {
+    width: 100%;
+  }
+
+  .connection-info p {
+    line-height: 1.6;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .connection-badge .status-dot,
+  .spin {
+    animation: none;
+  }
+
+  .connection-banner {
+    transition: none;
+  }
 }

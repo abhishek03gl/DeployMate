@@ -183,7 +183,30 @@ exposing the token or upstream response details.
 
 The integration monitors CI workflow executions. It does not itself execute application deployments to Vercel or Render.
 
-### 6.6 Deployment Failure Analysis
+### 6.6 Backend Connection Recovery
+
+The React frontend starts each attempt with `GET /api/health`, then reads the
+dashboard, deployments, monitors, logs and alerts in parallel. These reads
+share a 15-second deadline. Up to five attempts and delays of 2, 4, 8, and 16
+seconds give the cycle a 105-second budget. Network failures, timeouts and
+HTTP 408, 429, 500, 502, 503 and 504 are eligible for recovery. Other HTTP
+errors end the cycle immediately. Mutation requests keep their existing
+single-send behavior. GitHub workflow reads have a separate timeout and
+cannot block dashboard recovery.
+
+The dashboard applies a new snapshot after all core reads succeed. During
+an outage the previous snapshot remains visible with a stale-data notice.
+The banner shows connection state and retry progress. Concurrent refreshes
+share the active cycle, and React cleanup cancels its requests and timers,
+including during Strict Mode remounts. Polling runs 15 seconds after each
+successful load. Once a cycle fails, **Retry Connection** starts a fresh cycle
+and a successful retry resumes polling.
+
+This handles Render cold starts gracefully while Render takes its usual time
+to start the backend. If recovery keeps failing, check the Render service
+logs, verify `VITE_API_URL`, and confirm that CORS allows the frontend origin.
+
+### 6.7 Deployment Failure Analysis
 
 This module performs rule-based analysis of deployment failure reasons.
 
@@ -327,7 +350,8 @@ When a deployment is completed with a failed status:
 
 ## 11. Testing Strategy
 
-The backend contains automated tests implemented using Pytest.
+The backend contains automated tests implemented using Pytest. Frontend
+connection recovery behavior is tested with Node's built-in test runner.
 
 The test suite includes:
 
@@ -338,13 +362,15 @@ The test suite includes:
 - Log API tests.
 - Alert API tests.
 - GitHub workflow API tests.
+- Frontend timeout, retry, cancellation, and recovery tests.
 - Failure analysis rule tests.
 - Deployment lifecycle tests.
 - Invalid operation tests.
 
-The test suite uses an isolated in-memory SQLite database for testing, avoiding changes to the production PostgreSQL database.
-
-**Latest recorded test result:** 21 tests passed.
+The backend test suite uses an isolated in-memory SQLite database. Run
+`python -m pytest -v` from `backend/` and `npm test` from `frontend/`.
+The frontend suite covers both automatic and manual recovery with mocked
+requests and controlled timers.
 
 ## 12. CI/CD Pipeline
 
@@ -362,6 +388,7 @@ GitHub Actions automates backend and frontend validation.
 
 - Sets up Node.js.
 - Installs dependencies using npm.
+- Executes automated frontend tests.
 - Builds the production frontend.
 
 The workflow runs on pushes and pull requests targeting `main`.

@@ -9,7 +9,7 @@ Install the following software:
 | Software | Purpose |
 |---|---|
 | Python | Backend development |
-| Node.js and npm | Frontend development |
+| Node.js 22 and npm | Frontend development |
 | PostgreSQL | Database |
 | Git | Version control |
 | Windsurf / VS Code | Code editor |
@@ -190,13 +190,30 @@ Create the production build:
 npm run build
 ```
 
-The generated production files are stored in:
+The generated production files are stored in `frontend/dist/`.
 
-```text
-frontend/dist/
+## 9. Frontend Connection Recovery Tests
+
+The frontend uses `VITE_API_URL` when set and otherwise targets
+`http://127.0.0.1:8000`. Each attempt checks `/api/health` and loads the
+dashboard within a shared 15-second deadline. Temporary read failures
+retry after 2, 4, 8, and 16 seconds. The maximum is five attempts per cycle,
+with a 105-second total retry budget. Existing data stays visible during
+recovery. Automatic polling pauses when the cycle fails and resumes after
+a successful **Retry Connection**. Requests that change data are sent once.
+
+This handles Render cold starts gracefully. The actual startup delay on
+Render remains the same.
+
+Run the frontend recovery tests from the repository root:
+
+```powershell
+cd frontend
+npm ci
+npm test
 ```
 
-## 9. Git Commands
+## 10. Git Commands
 
 Check repository status:
 
@@ -234,7 +251,7 @@ Pull the latest changes:
 git pull origin main
 ```
 
-## 10. GitHub Actions
+## 11. GitHub Actions
 
 Open the repository's Actions page:
 
@@ -246,9 +263,10 @@ The workflow validates:
 
 - Backend imports.
 - Backend automated tests.
+- Frontend automated recovery tests.
 - Frontend production build.
 
-## 11. Production URLs
+## 12. Production URLs
 
 | Component | URL |
 |---|---|
@@ -258,7 +276,7 @@ The workflow validates:
 | GitHub Repository | https://github.com/abhishek03gl/DeployMate |
 | GitHub Actions | https://github.com/abhishek03gl/DeployMate/actions |
 
-## 12. Production Environment Variables
+## 13. Production Environment Variables
 
 ### Vercel
 
@@ -291,7 +309,7 @@ The backend omits the `Authorization` header when the variable is unavailable,
 so local unauthenticated access continues to work. Never commit the actual token;
 use `backend/.env.example` as the configuration template.
 
-## 13. Troubleshooting
+## 14. Troubleshooting
 
 ### Backend does not start
 
@@ -305,12 +323,13 @@ Verify that `backend/.env` exists and contains a valid database URL.
 
 ### Frontend cannot connect to backend
 
-Check:
+If the banner says **Backend may be waking up**, let the retry cycle run.
+If it ends in **Disconnected**, check the following before choosing
+**Retry Connection** again:
 
-1. Whether the backend is running.
-2. Whether the API URL is correct.
-3. Whether CORS allows the frontend origin.
-4. Whether the production `VITE_API_URL` is configured correctly.
+1. Open `/api/health` on the configured backend URL and confirm it returns JSON.
+2. Verify `VITE_API_URL` points to that backend and CORS allows the frontend origin.
+3. Check Render logs for startup or database errors if the hosted backend still fails.
 
 ### PostgreSQL connection error
 
@@ -341,7 +360,7 @@ py -m pip install -r requirements.txt
 py -m pytest -v
 ```
 
-## 14. Important Notes
+## 15. Important Notes
 
 - Keep the backend and frontend terminals running during local development.
 - Do not commit `.env` files.
