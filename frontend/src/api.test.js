@@ -1,4 +1,5 @@
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 
 import {
@@ -9,8 +10,28 @@ import {
   createDashboardRecovery,
   createSingleFlight,
   fetchWithTimeout,
+  githubWorkflowUrl,
   waitForBackend,
 } from "./api.js";
+
+test("external workflow links stay on HTTPS GitHub Actions run pages", () => {
+  const run = "https://github.com/owner/project/actions/runs/123";
+  assert.equal(githubWorkflowUrl(run + "?filter=all"), run);
+  for (const value of [null, "mailto:someone@example.org", "https://other.example/run", "https://github.com/settings"]) {
+    assert.equal(githubWorkflowUrl(value), null);
+  }
+});
+
+test("Git deploys remain on hold and the Render rewrite matches only the production hostname", () => {
+  const config = JSON.parse(readFileSync(new URL("../vercel.json", import.meta.url), "utf8"));
+  assert.equal(config.git.deploymentEnabled, false);
+  assert.equal(config.rewrites.length, 1);
+  const [condition] = config.rewrites[0].has;
+  assert.equal(condition.type, "host");
+  const hostname = new RegExp(condition.value);
+  assert.ok(hostname.test("deploymate-kappa.vercel.app"));
+  assert.equal(hostname.test("deploymate-preview.vercel.app"), false);
+});
 
 function transientError(status = 503) {
   return new ApiError(`HTTP ${status}`, { status });
@@ -106,7 +127,7 @@ test("fetchWithTimeout aborts a request and reports a timeout", async () => {
 
   try {
     await assert.rejects(
-      fetchWithTimeout("http://test.local/api/health", { timeout: 5 }),
+      fetchWithTimeout("/api/health", { timeout: 5 }),
       (error) => error instanceof TimeoutError
     );
   } finally {
@@ -119,7 +140,7 @@ test("fetchWithTimeout rejects an already-cancelled request", async () => {
   controller.abort();
 
   await assert.rejects(
-    fetchWithTimeout("http://test.local/api/health", {
+    fetchWithTimeout("/api/health", {
       signal: controller.signal,
     }),
     (error) => error.name === "AbortError"
@@ -182,7 +203,7 @@ test("fetchWithTimeout aborts a stalled response body at the deadline", async ({
   });
 
   const timedOut = assert.rejects(
-    fetchWithTimeout("http://test.local/api/health", { timeout: 5000 }),
+    fetchWithTimeout("/api/health", { timeout: 5000 }),
     TimeoutError
   );
   await flushRequests();
@@ -238,7 +259,7 @@ function observeDashboard(t, request) {
 test("an immediate connection reads the dashboard once even with simultaneous refreshes", async (t) => {
   const paths = [];
   const { recovery, snapshots, failures, progress } = observeDashboard(t, async (url) => {
-    const path = new URL(url).pathname;
+    const path = new URL(url, "http://test.local").pathname;
     paths.push(path);
     return { path };
   });

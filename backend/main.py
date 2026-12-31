@@ -1,6 +1,7 @@
 import json
 import os
 import time
+from contextlib import asynccontextmanager
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
@@ -8,12 +9,15 @@ from datetime import datetime, timezone
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Depends
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import APIRouter, FastAPI, HTTPException, Depends, Request as APIRequest
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from database import engine, Base, SessionLocal
+from database import engine, get_db, require_migrated_schema
+from auth import AuthBodyLimit, require_auth_configuration, require_owner, router as auth_router
+from monitor_security import BlockedDestination, MonitorBusy, check_destination, verify_destination
 import models
 
 GITHUB_REPO_OWNER = "abhishek03gl"
@@ -50,13 +54,52 @@ class _TrustedGitHubRedirectHandler(HTTPRedirectHandler):
 
 
 github_opener = build_opener(_TrustedGitHubRedirectHandler())
+@asynccontextmanager
+async def lifespan(application):
+    # Unit tests explicitly replace the database dependency. Real deployments
+    # and browser tests must start against a migrated database.
+    if get_db not in application.dependency_overrides:
+        require_auth_configuration()
+        require_migrated_schema(engine)
+    yield
+
+
 app = FastAPI(
     title="DeployMate API",
     description="Intelligent Deployment Monitoring Platform",
-    version="1.0.0"
+    version="1.0.0",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+    redirect_slashes=False,
+    lifespan=lifespan,
 )
 
-Base.metadata.create_all(bind=engine)
+app.add_middleware(AuthBodyLimit)
+private = APIRouter(dependencies=[Depends(require_owner)])
+app.include_router(auth_router)
+
+
+@app.middleware("http")
+async def prevent_caching(request, call_next):
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["CDN-Cache-Control"] = "no-store"
+    response.headers["Vercel-CDN-Cache-Control"] = "no-store"
+    return response
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: APIRequest, error: RequestValidationError):
+    if request.url.path.startswith("/api/auth/"):
+        # FastAPI's default validation details can contain the raw request value.
+        allowed = {"name", "email", "password", "invitation_code"}
+        fields = sorted({loc[-1] for item in error.errors() if (loc := item["loc"]) and loc[-1] in allowed})
+        return JSONResponse(status_code=422, content={"detail": {"message": "Check the submitted fields.",
+                                                                  "fields": fields}})
+    return JSONResponse(status_code=422, content={"detail": "Check the submitted fields."})
+
+
 def parse_github_datetime(value):
     if not value:
         return None
@@ -177,34 +220,6 @@ def fetch_github_workflow_runs():
             detail="Unable to connect to GitHub. Please try again.",
         )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "https://deploymate-kappa.vercel.app",
-        *[
-            f"http://{host}:{port}"
-            for host in ("localhost", "127.0.0.1")
-            for port in (4173, 5173, 5174)
-        ],
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-# ==========================================
-# DATABASE SESSION
-# ==========================================
-
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
 # ==========================================
 # PYDANTIC MODELS
 # ==========================================
@@ -315,28 +330,16 @@ def create_alert(db, title, message, severity, source, source_id):
 # HOME AND HEALTH
 # ==========================================
 
-@app.get("/")
-def home():
-    return {
-        "message": "Welcome to DeployMate API",
-        "status": "running"
-    }
-
-
 @app.get("/api/health")
 def health_check():
-    return {
-        "application": "DeployMate",
-        "status": "healthy",
-        "timestamp": datetime.now(timezone.utc)
-    }
+    return {"status": "healthy"}
 
 
 # ==========================================
 # DASHBOARD STATISTICS
 # ==========================================
 
-@app.get("/api/dashboard")
+@private.get("/api/dashboard")
 def dashboard(db: Session = Depends(get_db)):
 
     deployments = db.query(models.Deployment).all()
@@ -381,7 +384,7 @@ def dashboard(db: Session = Depends(get_db)):
 # STAGE 2-4 - DEPLOYMENT MANAGEMENT
 # ==========================================
 
-@app.post("/api/deployments", status_code=201)
+@private.post("/api/deployments", status_code=201)
 def create_deployment(
     deployment: DeploymentCreate,
     db: Session = Depends(get_db)
@@ -406,7 +409,7 @@ def create_deployment(
     }
 
 
-@app.get("/api/deployments")
+@private.get("/api/deployments")
 def get_deployments(db: Session = Depends(get_db)):
 
     deployments = (
@@ -423,7 +426,7 @@ def get_deployments(db: Session = Depends(get_db)):
     }
 
 
-@app.get("/api/deployments/{deployment_id}")
+@private.get("/api/deployments/{deployment_id}")
 def get_deployment(
     deployment_id: str,
     db: Session = Depends(get_db)
@@ -442,7 +445,7 @@ def get_deployment(
     return deployment_data(deployment)
 
 
-@app.post("/api/deployments/{deployment_id}/start")
+@private.post("/api/deployments/{deployment_id}/start")
 def start_deployment(
     deployment_id: str,
     db: Session = Depends(get_db)
@@ -477,7 +480,7 @@ def start_deployment(
 
 
 
-@app.post("/api/deployments/{deployment_id}/complete")
+@private.post("/api/deployments/{deployment_id}/complete")
 def complete_deployment(
     deployment_id: str,
     result: DeploymentResult,
@@ -549,7 +552,7 @@ def complete_deployment(
 # STAGE 10 - DEPLOYMENT FAILURE ANALYSIS API
 # ==========================================
 
-@app.get("/api/deployments/{deployment_id}/analysis")
+@private.get("/api/deployments/{deployment_id}/analysis")
 def get_deployment_analysis(
     deployment_id: str,
     db: Session = Depends(get_db)
@@ -596,19 +599,18 @@ def get_deployment_analysis(
 # STAGE 5 - APPLICATION HEALTH MONITORING
 # ==========================================
 
-@app.post("/api/monitors", status_code=201)
+@private.post("/api/monitors", status_code=201)
 def create_monitor(
     monitor: MonitorCreate,
     db: Session = Depends(get_db)
 ):
 
-    parsed_url = urlparse(monitor.url)
-
-    if parsed_url.scheme not in ["http", "https"] or not parsed_url.hostname:
-        raise HTTPException(
-            status_code=400,
-            detail="Please provide a valid HTTP or HTTPS URL."
-        )
+    try:
+        verify_destination(monitor.url)
+    except BlockedDestination:
+        raise HTTPException(422, "Monitor destination is not approved.") from None
+    except MonitorBusy:
+        raise HTTPException(503, "Monitor check capacity is busy.") from None
 
     new_monitor = models.Monitor(
         id=str(uuid4()),
@@ -628,7 +630,7 @@ def create_monitor(
     }
 
 
-@app.get("/api/monitors")
+@private.get("/api/monitors")
 def get_monitors(db: Session = Depends(get_db)):
 
     monitors = db.query(models.Monitor).all()
@@ -641,7 +643,7 @@ def get_monitors(db: Session = Depends(get_db)):
     }
 
 
-@app.post("/api/monitors/{monitor_id}/check")
+@private.post("/api/monitors/{monitor_id}/check")
 def check_monitor(
     monitor_id: str,
     db: Session = Depends(get_db)
@@ -658,25 +660,18 @@ def check_monitor(
         )
 
     start_time = time.perf_counter()
-    status_code = None
-    error_message = None
-
     try:
-        request = Request(
-            monitor.url,
-            headers={"User-Agent": "DeployMate-Monitor/1.0"},
-            method="GET"
-        )
+        status_code = check_destination(monitor.url)
+    except BlockedDestination:
+        raise HTTPException(422, "Monitor destination is not approved for checks.") from None
+    except MonitorBusy:
+        raise HTTPException(503, "Monitor check capacity is busy.") from None
 
-        with urlopen(request, timeout=5) as response:
-            status_code = response.status
-
-    except HTTPError as error:
-        status_code = error.code
-        error_message = f"HTTP error: {error.code}"
-
-    except (URLError, TimeoutError, OSError) as error:
-        error_message = str(error)
+    error_message = None
+    if status_code is None:
+        error_message = "The monitor could not reach the approved service."
+    elif not 200 <= status_code < 300:
+        error_message = f"The approved service returned HTTP {status_code}."
 
     response_time = round(
         (time.perf_counter() - start_time) * 1000, 2
@@ -684,7 +679,7 @@ def check_monitor(
 
     is_online = (
         status_code is not None
-        and 200 <= status_code < 400
+        and 200 <= status_code < 300
     )
 
     current_status = "Online" if is_online else "Offline"
@@ -727,7 +722,7 @@ def check_monitor(
     }
 
 
-@app.get("/api/monitors/{monitor_id}/history")
+@private.get("/api/monitors/{monitor_id}/history")
 def get_monitor_history(
     monitor_id: str,
     db: Session = Depends(get_db)
@@ -753,7 +748,7 @@ def get_monitor_history(
 # STAGE 6 - LOG MANAGEMENT
 # ==========================================
 
-@app.post("/api/logs", status_code=201)
+@private.post("/api/logs", status_code=201)
 def create_log(
     log: LogCreate,
     db: Session = Depends(get_db)
@@ -777,7 +772,7 @@ def create_log(
     }
 
 
-@app.get("/api/logs")
+@private.get("/api/logs")
 def get_logs(
     level: str = None,
     application: str = None,
@@ -814,7 +809,7 @@ def get_logs(
     }
 
 
-@app.get("/api/logs/{log_id}")
+@private.get("/api/logs/{log_id}")
 def get_log(
     log_id: str,
     db: Session = Depends(get_db)
@@ -951,7 +946,7 @@ def analyze_deployment_failure(failure_reason, environment):
 # STAGE 7 - ALERT MANAGEMENT
 # ==========================================
 
-@app.get("/api/alerts")
+@private.get("/api/alerts")
 def get_alerts(db: Session = Depends(get_db)):
 
     alerts = (
@@ -976,7 +971,7 @@ def get_alerts(db: Session = Depends(get_db)):
     }
 
 
-@app.get("/api/alerts/{alert_id}")
+@private.get("/api/alerts/{alert_id}")
 def get_alert(
     alert_id: str,
     db: Session = Depends(get_db)
@@ -995,7 +990,7 @@ def get_alert(
     return alert_data(alert)
 
 
-@app.post("/api/alerts/{alert_id}/resolve")
+@private.post("/api/alerts/{alert_id}/resolve")
 def resolve_alert(
     alert_id: str,
     db: Session = Depends(get_db)
@@ -1028,7 +1023,7 @@ def resolve_alert(
         "alert": alert_data(alert)
     }
 
-@app.post("/api/github/sync")
+@private.post("/api/github/sync")
 def sync_github_workflow_runs(db: Session = Depends(get_db)):
     workflow_runs = fetch_github_workflow_runs()
 
@@ -1084,7 +1079,7 @@ def sync_github_workflow_runs(db: Session = Depends(get_db)):
     }
 
 
-@app.get("/api/github/workflow-runs")
+@private.get("/api/github/workflow-runs")
 def get_github_workflow_runs(db: Session = Depends(get_db)):
     workflow_runs = (
         db.query(models.GitHubWorkflowRun)
@@ -1110,3 +1105,5 @@ def get_github_workflow_runs(db: Session = Depends(get_db)):
             for run in workflow_runs
         ],
     }
+
+app.include_router(private)

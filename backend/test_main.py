@@ -1,4 +1,6 @@
 import json
+import secrets
+from datetime import timedelta
 
 import pytest
 from urllib.error import HTTPError
@@ -13,6 +15,7 @@ from sqlalchemy.pool import StaticPool
 import main
 import models
 from database import Base
+from auth import digest, now_utc
 
 
 TEST_DATABASE_URL = "sqlite://"
@@ -33,6 +36,19 @@ TestingSessionLocal = sessionmaker(
 @pytest.fixture
 def client():
     Base.metadata.create_all(bind=test_engine)
+    cookie = secrets.token_urlsafe(32)
+    csrf = secrets.token_urlsafe(32)
+    now = now_utc()
+
+    with TestingSessionLocal() as db:
+        owner = models.User(name="Test owner", email="owner@example.org", password_hash="unusable",
+                            active=True, created_at=now)
+        db.add(owner)
+        db.flush()
+        db.add(models.DashboardOwner(slot=1, user_id=owner.id))
+        db.add(models.AuthSession(digest=digest(cookie), user_id=owner.id, csrf_token=csrf,
+                                  created_at=now, expires_at=now + timedelta(hours=8)))
+        db.commit()
 
     def override_get_db():
         db = TestingSessionLocal()
@@ -43,16 +59,21 @@ def client():
 
     main.app.dependency_overrides[main.get_db] = override_get_db
 
-    with TestClient(main.app) as test_client:
+    with TestClient(main.app, base_url="https://testserver", headers={
+        "Origin": "https://testserver", "X-DeployMate-Request": "1", "X-CSRF-Token": csrf,
+    }) as test_client:
+        test_client.cookies.set("__Host-deploymate_session", cookie)
         yield test_client
 
     main.app.dependency_overrides.clear()
     Base.metadata.drop_all(bind=test_engine)
 
 
-def test_root_endpoint(client):
-    response = client.get("/")
+def test_public_health_endpoint(client):
+    response = client.get("/api/health")
     assert response.status_code == 200
+    assert response.json() == {"status": "healthy"}
+    assert client.get("/").status_code == 404
 
 
 def test_dashboard_endpoint(client):
@@ -462,15 +483,15 @@ def test_queued_deployment_cannot_be_completed(client):
 
 @pytest.mark.parametrize("host", ["localhost", "127.0.0.1"])
 @pytest.mark.parametrize("port", [4173, 5173, 5174])
-def test_frontend_origins(client, host, port):
+def test_direct_cross_origin_preflight_does_not_grant_credentials(client, host, port):
     origin = f"http://{host}:{port}"
     response = client.options("/api/deployments", headers={
         "Origin": origin,
         "Access-Control-Request-Method": "POST",
         "Access-Control-Request-Headers": "content-type",
     })
-    assert response.status_code == 200
-    assert response.headers["access-control-allow-origin"] == origin
+    assert response.status_code == 405
+    assert "access-control-allow-origin" not in response.headers
 
 
 def test_unlisted_origin(client):
