@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import time
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -8,13 +9,19 @@ from datetime import datetime, timezone
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Depends
+from fastapi import APIRouter, FastAPI, HTTPException, Depends
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
+from sqlalchemy import text
+from sqlalchemy.orm import Session, sessionmaker
 
-from database import engine, Base, SessionLocal
+from database import Base, create_configured_engine
+from demo_data import require_demo_fixture
+from hybrid import SafeResponses, configure_owner_engine, create_owner_app, flag, validation_error
 import models
+from monitor_security import BlockedDestination, MonitorBusy, check_destination, verify_destination
 
 GITHUB_REPO_OWNER = "abhishek03gl"
 GITHUB_REPO_NAME = "DeployMate"
@@ -50,13 +57,62 @@ class _TrustedGitHubRedirectHandler(HTTPRedirectHandler):
 
 
 github_opener = build_opener(_TrustedGitHubRedirectHandler())
+DEMO_MODE = flag("DEPLOYMATE_DEMO_MODE")
+HYBRID_MODE = flag("DEPLOYMATE_HYBRID_MODE")
+if (os.getenv("RENDER") or os.getenv("RENDER_SERVICE_ID")) and not HYBRID_MODE:
+    raise RuntimeError("Hosted DeployMate requires hybrid mode and isolated database credentials.")
+if HYBRID_MODE and not DEMO_MODE:
+    raise RuntimeError("Hybrid mode requires the fictional public demo database.")
+engine = create_configured_engine()
+SessionLocal = sessionmaker(bind=engine, autoflush=False)
+owner_engine = configure_owner_engine(engine) if HYBRID_MODE else None
+workspace = APIRouter()
+
 app = FastAPI(
     title="DeployMate API",
     description="Intelligent Deployment Monitoring Platform",
-    version="1.0.0"
+    version="1.0.0",
+    openapi_url=None if DEMO_MODE else "/openapi.json",
 )
 
-Base.metadata.create_all(bind=engine)
+app.add_middleware(SafeResponses)
+app.add_exception_handler(RequestValidationError, validation_error)
+if HYBRID_MODE:
+    # Access logs can contain private GET query strings.
+    logging.getLogger("uvicorn.access").disabled = True
+
+if DEMO_MODE:
+    if engine.dialect.name == "postgresql" and os.getenv("DATABASE_SSL_VERIFY", "false").lower() != "true":
+        raise RuntimeError("Public PostgreSQL demo mode requires verified TLS.")
+    with SessionLocal() as db:
+        if engine.dialect.name == "postgresql":
+            db.execute(text("SET TRANSACTION READ ONLY"))
+            can_write = db.scalar(text(
+                "SELECT has_schema_privilege(current_user, 'public', 'CREATE') OR EXISTS ("
+                "SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND "
+                "(has_table_privilege(format('%I.%I', schemaname, tablename), "
+                "'INSERT,UPDATE,DELETE,TRUNCATE') OR "
+                "has_any_column_privilege(format('%I.%I', schemaname, tablename), 'INSERT,UPDATE')))"
+            ))
+            if can_write:
+                raise RuntimeError("Public PostgreSQL demo mode requires a read-only app role.")
+        require_demo_fixture(db)
+else:
+    Base.metadata.create_all(bind=engine)
+
+
+@app.middleware("http")
+async def enforce_demo_reads(request, call_next):
+    owner_route = HYBRID_MODE and request.url.path.startswith("/api/owner/")
+    if DEMO_MODE and not owner_route and request.method not in {"GET", "HEAD", "OPTIONS"}:
+        return JSONResponse(
+            status_code=405,
+            content={"detail": "The public demo is read-only."},
+            headers={"Allow": "GET, HEAD, OPTIONS"},
+        )
+    return await call_next(request)
+
+
 def parse_github_datetime(value):
     if not value:
         return None
@@ -187,8 +243,8 @@ app.add_middleware(
             for port in (4173, 5173, 5174)
         ],
     ],
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_credentials=not DEMO_MODE,
+    allow_methods=["GET", "HEAD", "OPTIONS"] if DEMO_MODE else ["*"],
     allow_headers=["*"],
 )
 
@@ -200,6 +256,8 @@ app.add_middleware(
 def get_db():
     db = SessionLocal()
     try:
+        if DEMO_MODE and db.get_bind().dialect.name == "postgresql":
+            db.execute(text("SET TRANSACTION READ ONLY"))
         yield db
     finally:
         db.close()
@@ -328,6 +386,8 @@ def health_check():
     return {
         "application": "DeployMate",
         "status": "healthy",
+        "demo_mode": DEMO_MODE,
+        "hybrid_mode": HYBRID_MODE,
         "timestamp": datetime.now(timezone.utc)
     }
 
@@ -336,7 +396,7 @@ def health_check():
 # DASHBOARD STATISTICS
 # ==========================================
 
-@app.get("/api/dashboard")
+@workspace.get("/dashboard")
 def dashboard(db: Session = Depends(get_db)):
 
     deployments = db.query(models.Deployment).all()
@@ -381,7 +441,7 @@ def dashboard(db: Session = Depends(get_db)):
 # STAGE 2-4 - DEPLOYMENT MANAGEMENT
 # ==========================================
 
-@app.post("/api/deployments", status_code=201)
+@workspace.post("/deployments", status_code=201)
 def create_deployment(
     deployment: DeploymentCreate,
     db: Session = Depends(get_db)
@@ -406,7 +466,7 @@ def create_deployment(
     }
 
 
-@app.get("/api/deployments")
+@workspace.get("/deployments")
 def get_deployments(db: Session = Depends(get_db)):
 
     deployments = (
@@ -423,7 +483,7 @@ def get_deployments(db: Session = Depends(get_db)):
     }
 
 
-@app.get("/api/deployments/{deployment_id}")
+@workspace.get("/deployments/{deployment_id}")
 def get_deployment(
     deployment_id: str,
     db: Session = Depends(get_db)
@@ -442,7 +502,7 @@ def get_deployment(
     return deployment_data(deployment)
 
 
-@app.post("/api/deployments/{deployment_id}/start")
+@workspace.post("/deployments/{deployment_id}/start")
 def start_deployment(
     deployment_id: str,
     db: Session = Depends(get_db)
@@ -477,7 +537,7 @@ def start_deployment(
 
 
 
-@app.post("/api/deployments/{deployment_id}/complete")
+@workspace.post("/deployments/{deployment_id}/complete")
 def complete_deployment(
     deployment_id: str,
     result: DeploymentResult,
@@ -549,7 +609,7 @@ def complete_deployment(
 # STAGE 10 - DEPLOYMENT FAILURE ANALYSIS API
 # ==========================================
 
-@app.get("/api/deployments/{deployment_id}/analysis")
+@workspace.get("/deployments/{deployment_id}/analysis")
 def get_deployment_analysis(
     deployment_id: str,
     db: Session = Depends(get_db)
@@ -596,19 +656,18 @@ def get_deployment_analysis(
 # STAGE 5 - APPLICATION HEALTH MONITORING
 # ==========================================
 
-@app.post("/api/monitors", status_code=201)
+@workspace.post("/monitors", status_code=201)
 def create_monitor(
     monitor: MonitorCreate,
     db: Session = Depends(get_db)
 ):
 
-    parsed_url = urlparse(monitor.url)
-
-    if parsed_url.scheme not in ["http", "https"] or not parsed_url.hostname:
-        raise HTTPException(
-            status_code=400,
-            detail="Please provide a valid HTTP or HTTPS URL."
-        )
+    try:
+        verify_destination(monitor.url)
+    except BlockedDestination:
+        raise HTTPException(status_code=400, detail="Monitor URL is not approved for outbound checks.") from None
+    except MonitorBusy:
+        raise HTTPException(status_code=503, detail="Monitor checks are busy. Try again shortly.") from None
 
     new_monitor = models.Monitor(
         id=str(uuid4()),
@@ -628,7 +687,7 @@ def create_monitor(
     }
 
 
-@app.get("/api/monitors")
+@workspace.get("/monitors")
 def get_monitors(db: Session = Depends(get_db)):
 
     monitors = db.query(models.Monitor).all()
@@ -641,7 +700,7 @@ def get_monitors(db: Session = Depends(get_db)):
     }
 
 
-@app.post("/api/monitors/{monitor_id}/check")
+@workspace.post("/monitors/{monitor_id}/check")
 def check_monitor(
     monitor_id: str,
     db: Session = Depends(get_db)
@@ -662,21 +721,16 @@ def check_monitor(
     error_message = None
 
     try:
-        request = Request(
-            monitor.url,
-            headers={"User-Agent": "DeployMate-Monitor/1.0"},
-            method="GET"
-        )
+        status_code = check_destination(monitor.url)
+    except BlockedDestination:
+        raise HTTPException(status_code=400, detail="Monitor URL is not approved for outbound checks.") from None
+    except MonitorBusy:
+        raise HTTPException(status_code=503, detail="Monitor checks are busy. Try again shortly.") from None
 
-        with urlopen(request, timeout=5) as response:
-            status_code = response.status
-
-    except HTTPError as error:
-        status_code = error.code
-        error_message = f"HTTP error: {error.code}"
-
-    except (URLError, TimeoutError, OSError) as error:
-        error_message = str(error)
+    if status_code is None:
+        error_message = "No response from the monitor destination."
+    elif status_code >= 400:
+        error_message = f"HTTP error: {status_code}"
 
     response_time = round(
         (time.perf_counter() - start_time) * 1000, 2
@@ -727,7 +781,7 @@ def check_monitor(
     }
 
 
-@app.get("/api/monitors/{monitor_id}/history")
+@workspace.get("/monitors/{monitor_id}/history")
 def get_monitor_history(
     monitor_id: str,
     db: Session = Depends(get_db)
@@ -753,7 +807,7 @@ def get_monitor_history(
 # STAGE 6 - LOG MANAGEMENT
 # ==========================================
 
-@app.post("/api/logs", status_code=201)
+@workspace.post("/logs", status_code=201)
 def create_log(
     log: LogCreate,
     db: Session = Depends(get_db)
@@ -777,7 +831,7 @@ def create_log(
     }
 
 
-@app.get("/api/logs")
+@workspace.get("/logs")
 def get_logs(
     level: str = None,
     application: str = None,
@@ -814,7 +868,7 @@ def get_logs(
     }
 
 
-@app.get("/api/logs/{log_id}")
+@workspace.get("/logs/{log_id}")
 def get_log(
     log_id: str,
     db: Session = Depends(get_db)
@@ -951,7 +1005,7 @@ def analyze_deployment_failure(failure_reason, environment):
 # STAGE 7 - ALERT MANAGEMENT
 # ==========================================
 
-@app.get("/api/alerts")
+@workspace.get("/alerts")
 def get_alerts(db: Session = Depends(get_db)):
 
     alerts = (
@@ -976,7 +1030,7 @@ def get_alerts(db: Session = Depends(get_db)):
     }
 
 
-@app.get("/api/alerts/{alert_id}")
+@workspace.get("/alerts/{alert_id}")
 def get_alert(
     alert_id: str,
     db: Session = Depends(get_db)
@@ -995,7 +1049,7 @@ def get_alert(
     return alert_data(alert)
 
 
-@app.post("/api/alerts/{alert_id}/resolve")
+@workspace.post("/alerts/{alert_id}/resolve")
 def resolve_alert(
     alert_id: str,
     db: Session = Depends(get_db)
@@ -1028,7 +1082,7 @@ def resolve_alert(
         "alert": alert_data(alert)
     }
 
-@app.post("/api/github/sync")
+@workspace.post("/github/sync")
 def sync_github_workflow_runs(db: Session = Depends(get_db)):
     workflow_runs = fetch_github_workflow_runs()
 
@@ -1084,7 +1138,7 @@ def sync_github_workflow_runs(db: Session = Depends(get_db)):
     }
 
 
-@app.get("/api/github/workflow-runs")
+@workspace.get("/github/workflow-runs")
 def get_github_workflow_runs(db: Session = Depends(get_db)):
     workflow_runs = (
         db.query(models.GitHubWorkflowRun)
@@ -1110,3 +1164,14 @@ def get_github_workflow_runs(db: Session = Depends(get_db)):
             for run in workflow_runs
         ],
     }
+
+
+if DEMO_MODE:
+    public = APIRouter()
+    public.routes.extend(route for route in workspace.routes if route.methods == {"GET"})
+    app.include_router(public, prefix="/api")
+else:
+    app.include_router(workspace, prefix="/api")
+
+if HYBRID_MODE:
+    app.mount("/api/owner", create_owner_app(owner_engine, workspace, get_db))
