@@ -74,7 +74,7 @@ The backend communicates with the GitHub REST API to retrieve workflow execution
        |           |           |
        v           v           v
    PostgreSQL   GitHub API   URL Monitoring
-   Database     Integration  Service
+   Database     Private Only Private Only
        |
        v
   Persistent Application Data
@@ -204,7 +204,7 @@ and a successful retry resumes polling.
 
 This handles Render cold starts gracefully while Render takes its usual time
 to start the backend. If recovery keeps failing, check the Render service
-logs, verify `VITE_API_URL`, and confirm that CORS allows the frontend origin.
+logs and verify that the same-origin Vite proxy or Vercel rewrite reaches the backend.
 
 ### 6.7 Deployment Failure Analysis
 
@@ -302,7 +302,7 @@ The API groups include:
 | `/api/github/workflow-runs` | Retrieve workflow run records |
 | `/api/deployments/{deployment_id}/analysis` | Retrieve deployment failure analysis |
 
-Interactive API documentation is available through Swagger UI at `/docs`.
+In private development, interactive API documentation is available through Swagger UI at `/docs`.
 
 ## 9. Deployment Lifecycle
 
@@ -395,50 +395,40 @@ The workflow runs on pushes and pull requests targeting `main`.
 
 ## 13. Production Deployment Architecture
 
-DeployMate is hosted using Vercel and Render.
+The portfolio uses Vercel Hobby, one Render Free API, and two PostgreSQL 18
+databases in the existing Neon Free project. Vercel rewrites same-origin
+`/api` requests to Render at the canonical HTTPS hostname.
 
-| Component | Hosting Platform |
+## 14. Public and private boundaries
+
+| Entry point | Data and authorization |
 |---|---|
-| React Frontend | Vercel |
-| FastAPI Backend | Render |
-| PostgreSQL Database | Render |
+| Public `/api/*` | Fictional fixtures only. The runtime login has SELECT privileges and uses read-only transactions. Writes and outbound operations are unavailable. |
+| `/api/owner/auth/*` | Login, session lookup, and logout for the singleton owner. Credentials and rate-limit records use the private database. |
+| `/api/owner/*` | Separate mounted router and database session. Every management route requires the owner session. Mutations also require the expected Origin, request marker, and CSRF token. |
 
-The frontend communicates with the production backend using the `VITE_API_URL` environment variable.
+The two runtime roles have no shared role memberships, database ownership, or
+peer database CONNECT access, including through PUBLIC and inherited grants.
+Startup verifies the boundary and the fictional fixture. The deploy-time
+operator bootstraps and recovers the one account through a private prompt.
+Authentication uses Argon2id, expiring revocable server-side sessions, and a
+Secure, HttpOnly, SameSite cookie on the canonical origin. No registration
+endpoint or invitation is shipped.
 
-The backend uses the `DATABASE_URL` environment variable for database connectivity.
+Public and private API responses use no-store. Private React views are
+unmounted on sign-out or session loss and cleared on page navigation. The
+backend suppresses access logs in hybrid mode and strips raw validation and
+unexpected error details. Owner monitor checks verify DNS results, pin the
+public address, verify the original HTTPS hostname, and follow no redirects.
+GitHub synchronization is explicit and uses an optional scoped token.
 
-Sensitive environment configuration is kept outside the Git repository.
+## 15. Operational limits
 
-## 14. Security and Configuration
-
-The project follows basic configuration and security practices:
-
-- Environment variables are used for database and optional GitHub API configuration.
-- `.env` files are excluded from Git.
-- `.env.example` provides a configuration template.
-- Production environment variables are configured through hosting dashboards.
-- CORS is configured to allow the frontend origins.
-- Database credentials are not hardcoded into application source files.
-
-## 15. Current Limitations
-
-- Failure analysis is rule-based rather than powered by a machine learning or generative AI model.
-- Application monitoring currently focuses on URL availability checks.
-- GitHub integration retrieves workflow execution metadata rather than triggering workflows.
-- Advanced authentication and role-based access control are not currently implemented.
-- Monitoring and notification capabilities can be expanded further.
-
-## 16. Future Scope
-
-Potential improvements include:
-
-1. Real-time monitoring and notifications.
-2. Advanced deployment analytics and visualizations.
-3. Authentication and role-based access control.
-4. More detailed application performance monitoring.
-5. Integration with additional CI/CD platforms.
-6. Advanced failure classification and diagnosis.
-7. Deployment automation integrations.
+Render and Neon cold starts apply to both workspaces. Usage on the two Neon
+databases shares one Free project allowance. The hosted dashboards use manual
+refresh. A backend compromise could expose both runtime credentials, and a
+private database configuration failure can block startup for both workspaces.
+Use the deployment and recovery checklist before publishing the hybrid service.
 
 ## 17. Conclusion
 

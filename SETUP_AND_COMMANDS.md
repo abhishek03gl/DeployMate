@@ -30,23 +30,20 @@ git clone https://github.com/abhishek03gl/DeployMate.git
 cd DeployMate
 ```
 
-## 3. PostgreSQL Setup
+## 3. Private local database
 
-Create a PostgreSQL database named:
+SQLite supports private development without a database password. Set the
+session's database URL to a private scratch file outside the checkout.
 
-```text
-deploymate_db
+```powershell
+$env:DATABASE_URL = 'sqlite:///' + ($env:LOCALAPPDATA -replace '\\','/') + '/deploymate-private.sqlite'
+$env:DATABASE_SSL_VERIFY = 'false'
+$env:DEPLOYMATE_DEMO_MODE = 'false'
 ```
 
-Configure the database connection in `backend/.env`:
-
-```env
-DATABASE_URL=postgresql+pg8000://username:password@localhost:5432/deploymate_db
-```
-
-Replace the username and password with your PostgreSQL credentials.
-
-Never commit the actual `.env` file to GitHub.
+For local PostgreSQL, use a separate database and a
+`postgresql+pg8000` connection URL supplied through your secrets
+workflow. Keep actual credentials out of files on an unprotected drive.
 
 ## 4. Backend Setup
 
@@ -62,34 +59,19 @@ Create a virtual environment:
 py -m venv venv
 ```
 
-Activate the virtual environment:
-
-```powershell
-.\venv\Scripts\Activate.ps1
-```
-
-If PowerShell blocks script execution, run:
-
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-```
-
-Then activate the environment again:
-
-```powershell
-.\venv\Scripts\Activate.ps1
-```
+Use the virtual environment's Python directly to avoid changing PowerShell
+execution policy.
 
 Install dependencies:
 
 ```powershell
-py -m pip install -r requirements.txt
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 Start the backend:
 
 ```powershell
-py -m uvicorn main:app --reload --port 8000
+.\venv\Scripts\python.exe -m uvicorn main:app --reload --port 8000
 ```
 
 Backend URL:
@@ -194,13 +176,9 @@ The generated production files are stored in `frontend/dist/`.
 
 ## 9. Frontend Connection Recovery Tests
 
-The frontend uses `VITE_API_URL` when set and otherwise targets
-`http://127.0.0.1:8000`. Each attempt checks `/api/health` and loads the
-dashboard within a shared 15-second deadline. Temporary read failures
-retry after 2, 4, 8, and 16 seconds. The maximum is five attempts per cycle,
-with a 105-second total retry budget. Existing data stays visible during
-recovery. Automatic polling pauses when the cycle fails and resumes after
-a successful **Retry Connection**. Requests that change data are sent once.
+The frontend sends requests to the same-origin `/api` path. Vite proxies it
+to `http://127.0.0.1:8000` by default. For a different local port, set
+`VITE_DEV_PROXY_TARGET` before starting Vite.
 
 This handles Render cold starts gracefully. The actual startup delay on
 Render remains the same.
@@ -272,42 +250,113 @@ The workflow validates:
 |---|---|
 | Frontend | https://deploymate-kappa.vercel.app |
 | Backend | https://deploymate-api.onrender.com |
-| Swagger API Docs | https://deploymate-api.onrender.com/docs |
 | GitHub Repository | https://github.com/abhishek03gl/DeployMate |
 | GitHub Actions | https://github.com/abhishek03gl/DeployMate/actions |
 
-## 13. Production Environment Variables
+## 13. Hybrid portfolio setup and release checklist
 
-### Vercel
+The hosted app requires hybrid mode. Private Stage 13 development remains
+available with both mode flags set to false. Use `VITE_DEV_PROXY_TARGET` only
+to change the loopback development or preview proxy. Production uses relative
+`/api` requests and needs no `VITE_API_URL` setting.
 
-Configure:
+### Approved database setup
 
-```env
-VITE_API_URL=https://deploymate-api.onrender.com
+1. In the existing Neon project, verify the **production** branch and its
+   direct Singapore endpoint. Use the empty demo database `neondb` and create
+   a separate empty `deploymate_owner` database. Keep the old Render database
+   untouched. Run this and all following production steps only after release approval.
+2. On the trusted operator workstation, from `backend`, start the two
+   initializers with hidden administrator credential prompts.
+
+```powershell
+python -m demo_data --neon
+python -m owner_admin initialize --neon
 ```
 
-### Render Backend
+   The first initializes only the fictional demo. The second creates the private
+   schema and exactly one owner. Verify the selected branch in the Console
+   before entering the private prompt. No Render data is used.
 
-Configure:
+3. From private `psql -X -W` sessions, use the same direct branch hostname
+   with `sslmode=verify-full`, an explicit trusted CA bundle for Windows libpq,
+   and `channel_binding=require`. Use native `\password` prompts to set the
+   new runtime passwords. Keep operator and runtime secrets out of local files,
+   command history, and transcripts.
 
-```env
-DATABASE_URL=postgresql+pg8000://<database-credentials>
+   Run as an operator with database and role administration permissions:
+
+```sql
+CREATE ROLE deploymate_demo_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+CREATE ROLE deploymate_owner_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+REVOKE ALL ON DATABASE neondb, deploymate_owner FROM PUBLIC;
+GRANT CONNECT ON DATABASE neondb TO deploymate_demo_reader;
+GRANT CONNECT ON DATABASE deploymate_owner TO deploymate_owner_app;
+\password deploymate_demo_reader
+\password deploymate_owner_app
 ```
 
-Use the actual internal PostgreSQL connection URL supplied by Render, with the `postgresql+pg8000://` driver prefix.
+   In a new session connected to **neondb**:
 
-Do not publish database credentials.
-
-Optional GitHub API authentication:
-
-```env
-GITHUB_TOKEN=<fine-grained-token-with-read-only-Actions-permission>
+```sql
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO deploymate_demo_reader;
+GRANT SELECT ON public.deployments, public.deployment_analyses, public.monitors,
+    public.logs, public.alerts, public.github_workflow_runs TO deploymate_demo_reader;
 ```
 
-Set this in Render to raise the GitHub API rate limit for workflow-run syncs.
-The backend omits the `Authorization` header when the variable is unavailable,
-so local unauthenticated access continues to work. Never commit the actual token;
-use `backend/.env.example` as the configuration template.
+   In a new session connected to **deploymate_owner**:
+
+```sql
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO deploymate_owner_app;
+GRANT SELECT, INSERT ON public.deployments, public.deployment_analyses, public.monitors,
+    public.logs, public.alerts, public.github_workflow_runs TO deploymate_owner_app;
+GRANT UPDATE ON public.deployments, public.monitors, public.alerts,
+    public.github_workflow_runs TO deploymate_owner_app;
+GRANT SELECT, UPDATE (password_hash) ON public.users TO deploymate_owner_app;
+GRANT SELECT, INSERT, DELETE, UPDATE (revoked_at) ON public.auth_sessions TO deploymate_owner_app;
+GRANT SELECT, INSERT, DELETE, UPDATE (count) ON public.auth_rate_limits TO deploymate_owner_app;
+```
+
+   Verify both runtime roles can connect only to their own database, including
+   through role memberships and PUBLIC. The app refuses startup if effective
+   privileges permit crossing the boundary. Keep administrator passwords out of Render.
+
+### Render and Vercel checklist
+
+1. Keep automatic production and preview deployment on hold through review.
+2. On Render set `DEPLOYMATE_HYBRID_MODE=true`, `DEPLOYMATE_DEMO_MODE=true`,
+   `DATABASE_SSL_VERIFY=true`, the demo reader URL in `DATABASE_URL`, and the
+   owner runtime URL in `OWNER_DATABASE_URL`. Use the same direct endpoint and
+   distinct roles/database names. Use the pg8000 URL format without libpq-only
+   query options or a pooler hostname.
+3. Set `AUTH_APP_ORIGIN` to the exact canonical HTTPS Vercel origin,
+   `AUTH_COOKIE_SECURE=true`, and a random `AUTH_RATE_LIMIT_KEY` of at least
+   32 characters. Configure exact operator-approved `MONITOR_ALLOWED_HOSTS`
+   and the optional read-only GitHub Actions `GITHUB_TOKEN`. Keep these only
+   in backend secret settings. Use the existing Uvicorn start command with
+   `--no-access-log`.
+4. Verify the canonical host and destination in `frontend/vercel.json`.
+   Deploy the reviewed API and then the matching Vercel build. Confirm public
+   fixtures, HTTP 405 on public mutations, and 401 for anonymous owner reads.
+   Verify owner sign-in, a private record, logout and session revocation through
+   the Vercel origin. Check that owner responses are no-store and private data
+   never appears in public reads. Verify previews cannot proxy to production.
+5. Watch Neon usage and Render cold starts. Leave backups of private data for
+   an approved encrypted storage workflow. If validation fails, hold the
+   release or remove public traffic from the hybrid service.
+
+### Owner recovery
+
+From a trusted operator terminal, verify the same private database endpoint
+and run the appropriate command. Resetting the password revokes existing sessions.
+Never run these commands with the public demo credentials.
+
+```powershell
+python -m owner_admin reset-password --neon
+python -m owner_admin revoke-sessions --neon
+```
 
 ## 14. Troubleshooting
 
@@ -319,7 +368,7 @@ Check whether Python dependencies are installed:
 py -m pip install -r requirements.txt
 ```
 
-Verify that `backend/.env` exists and contains a valid database URL.
+Verify that the backend process received a valid `DATABASE_URL`.
 
 ### Frontend cannot connect to backend
 
@@ -328,7 +377,7 @@ If it ends in **Disconnected**, check the following before choosing
 **Retry Connection** again:
 
 1. Open `/api/health` on the configured backend URL and confirm it returns JSON.
-2. Verify `VITE_API_URL` points to that backend and CORS allows the frontend origin.
+2. Verify the local Vite proxy target or the canonical Vercel rewrite reaches the backend.
 3. Check Render logs for startup or database errors if the hosted backend still fails.
 
 ### PostgreSQL connection error

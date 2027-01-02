@@ -2,7 +2,11 @@
 
 DeployMate is a full-stack deployment monitoring platform designed to track deployment lifecycles, monitor application health, manage logs and alerts, and provide intelligent rule-based failure analysis.
 
-It integrates GitHub Actions workflow monitoring and uses PostgreSQL for persistent data storage.
+The public portfolio demo shows fictional deployments, monitor history, logs,
+alerts, failure analysis, and CI runs. It is read-only. The single owner can
+sign in to a separate workspace with private records. Private local
+development retains the Stage 13 workflow, including deployment management,
+approved outbound monitor checks, and optional GitHub Actions sync.
 
 ## Live Demo
 
@@ -165,31 +169,21 @@ cd backend
 py -m venv venv
 ```
 
-Activate the virtual environment on Windows:
+From the backend directory, use the virtual environment's Python directly.
+This private SQLite example keeps its data outside the checkout and requires
+no credentials.
 
 ```powershell
-.\venv\Scripts\Activate.ps1
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
+$env:DATABASE_URL = 'sqlite:///' + ($env:LOCALAPPDATA -replace '\\','/') + '/deploymate-private.sqlite'
+$env:DEPLOYMATE_DEMO_MODE = 'false'
+$env:DATABASE_SSL_VERIFY = 'false'
+.\venv\Scripts\python.exe -m uvicorn main:app --reload --port 8000
 ```
 
-Install dependencies:
-
-```bash
-py -m pip install -r requirements.txt
-```
-
-Create a `.env` file inside the backend folder and configure your PostgreSQL connection:
-
-```env
-DATABASE_URL=postgresql+pg8000://username:password@localhost:5432/deploymate_db
-```
-
-Replace the placeholders with your own database credentials.
-
-Start the backend:
-
-```bash
-py -m uvicorn main:app --reload --port 8000
-```
+For private PostgreSQL development, provide the pg8000 URL through your
+approved secrets workflow. Keep actual credentials out of files on an
+unprotected drive.
 
 Backend: http://127.0.0.1:8000
 
@@ -212,11 +206,9 @@ npm run dev
 
 Frontend: http://localhost:5173
 
-For local development, the frontend defaults to the local backend URL. For production, configure:
-
-```env
-VITE_API_URL=https://deploymate-api.onrender.com
-```
+The frontend uses the Vite loopback proxy in development and the
+canonical Vercel same-origin rewrite in production. Set
+`VITE_DEV_PROXY_TARGET` only when your loopback backend uses a different port.
 
 ## Automated Testing
 
@@ -251,29 +243,22 @@ DeployMate uses GitHub Actions to automate:
 
 The pipeline runs on pushes and pull requests targeting the `main` branch.
 
-## Deployment
+## Hybrid portfolio deployment
 
-| Service | Platform |
-|---|---|
-| Frontend | Vercel |
-| Backend | Render |
-| PostgreSQL | Render |
+Vercel Hobby serves the React application. One Render Free service serves the
+public demo and the authenticated owner workspace. The existing Neon Free
+project hosts two logical PostgreSQL 18 databases with separate runtime roles.
+The public API can use only the fictional, SELECT-only demo database. Owner
+sign-in, reads, and changes use the private database. Registration is unavailable.
 
-Production environment variables are configured through the hosting platforms rather than committed to Git.
+The hosted app requires verified TLS, a canonical HTTPS origin, and effective
+cross-database denial for both runtime roles. The Vercel rewrite keeps API calls
+same-origin. The demo and owner dashboards refresh on demand, and monitoring
+and GitHub sync run only when explicitly requested by the owner.
 
-For the backend, configure `GITHUB_TOKEN` in Render with a fine-grained personal
-access token scoped to this repository and read-only Actions permissions. This
-variable is optional for local development. Never put a real token in
-`backend/.env.example` or commit it to the repository.
-
-## Future Enhancements
-
-- Advanced deployment analytics.
-- Real-time notifications.
-- More detailed monitoring metrics.
-- Role-based access control.
-- Enhanced failure diagnosis.
-- Additional deployment platform integrations.
+For private local Stage 13 development, keep both demo and hybrid mode disabled
+with a separate loopback database. For local hybrid testing and the gated release
+procedure, see [Setup and commands](SETUP_AND_COMMANDS.md).
 
 ## Author
 

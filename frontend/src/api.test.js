@@ -391,3 +391,46 @@ test("disposing and replacing recovery cancels the old cycle and ignores late re
   assert.equal(old.failures.length, 0);
   assert.equal(fresh.snapshots[0].health.fresh, true);
 });
+
+test("portfolio demo refreshes on demand without background database polling", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let healthReads = 0;
+  const { recovery, snapshots } = observeDashboard(t, async (url) => {
+    if (url.endsWith("/api/health")) {
+      healthReads += 1;
+      return { demo_mode: true };
+    }
+    return {};
+  });
+
+  await recovery.refresh();
+  t.mock.timers.tick(120000);
+  await flushRequests();
+  assert.equal(healthReads, 1);
+  assert.equal(snapshots.length, 1);
+  await recovery.refresh();
+  assert.equal(healthReads, 2);
+  assert.equal(snapshots.length, 2);
+});
+
+
+test("owner recovery scopes all reads and does not poll in the background", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const paths = [];
+  const recovery = createDashboardRecovery({
+    prefix: "/api/owner",
+    onStart: () => {},
+    onSuccess: () => {},
+    onFailure: (error) => assert.fail(error),
+    request: async (path) => {
+      paths.push(path);
+      return { refresh_on_demand: true, demo_mode: false };
+    },
+  });
+  t.after(() => recovery.dispose());
+  await recovery.refresh();
+  t.mock.timers.tick(120000);
+  await flushRequests();
+  assert.deepEqual(paths, ["health", "dashboard", "deployments", "monitors", "logs", "alerts"]
+    .map((path) => "/api/owner/" + path));
+});

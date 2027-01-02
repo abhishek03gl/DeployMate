@@ -1,8 +1,4 @@
-const configuredApiUrl = import.meta.env?.VITE_API_URL;
-
-export const API_URL = (
-  configuredApiUrl || "http://127.0.0.1:8000"
-).replace(/\/+$/, "");
+export const API_URL = import.meta.env ? "" : "http://127.0.0.1:8000";
 export const REQUEST_TIMEOUT_MS = 15000;
 export const RETRY_DELAYS = [2000, 4000, 8000, 16000];
 export const MAX_BACKEND_ATTEMPTS = RETRY_DELAYS.length + 1;
@@ -124,7 +120,7 @@ async function readJson(url, { signal }) {
 
 export function fetchWithTimeout(url, options = {}) {
   const settings = typeof options === "number" ? { timeout: options } : options;
-  return withTimeout((signal) => readJson(url, { signal }), settings);
+  return withTimeout((signal) => (settings.request ?? readJson)(url, { signal }), settings);
 }
 
 export async function waitForBackend({
@@ -133,13 +129,14 @@ export async function waitForBackend({
   signal,
   request = readJson,
   sleepFn = wait,
+  prefix = `${API_URL}/api`,
   loadDashboard,
 } = {}) {
   for (let attempt = 1; attempt <= MAX_BACKEND_ATTEMPTS; attempt += 1) {
     try {
       return await withTimeout(async (attemptSignal) => {
         onAttempt({ attempt, maxAttempts: MAX_BACKEND_ATTEMPTS });
-        const health = await request(`${API_URL}/api/health`, { signal: attemptSignal });
+        const health = await request(`${prefix}/health`, { signal: attemptSignal });
         if (attemptSignal.aborted) throw createAbortError();
         return loadDashboard ? loadDashboard(health, attemptSignal) : health;
       }, { signal });
@@ -163,6 +160,7 @@ export function createDashboardRecovery({
   onRetry,
   onSuccess,
   onFailure,
+  prefix = `${API_URL}/api`,
   request = readJson,
 }) {
   const gate = createSingleFlight();
@@ -172,7 +170,7 @@ export function createDashboardRecovery({
   async function loadDashboard(health, signal) {
     const resources = ["dashboard", "deployments", "monitors", "logs", "alerts"];
     const [dashboard, deployments, monitors, logs, alerts] = await Promise.all(
-      resources.map((resource) => request(`${API_URL}/api/${resource}`, { signal }))
+      resources.map((resource) => request(`${prefix}/${resource}`, { signal }))
     );
     return { health, dashboard, deployments, monitors, logs, alerts };
   }
@@ -195,6 +193,7 @@ export function createDashboardRecovery({
           onAttempt,
           onRetry,
           request,
+          prefix,
           signal: lifetime.signal,
           loadDashboard,
         });
@@ -205,7 +204,7 @@ export function createDashboardRecovery({
 
       if (lifetime.signal.aborted) return;
       onSuccess(snapshot);
-      pollTimer = setTimeout(refresh, 15000);
+      if (snapshot.health.demo_mode !== true && !snapshot.health.refresh_on_demand) pollTimer = setTimeout(refresh, 15000);
     });
   }
 

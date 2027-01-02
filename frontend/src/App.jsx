@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   CheckCircle2,
@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 
 import "./App.css";
+import Portfolio from "./Portfolio.jsx";
 
 import {
   API_URL,
@@ -31,7 +32,40 @@ const connectionLabels = {
   disconnected: ["Disconnected", "Backend connection could not be restored."],
 };
 
-function App() {
+export function Dashboard({ owner, onSignIn, onSignOut, onSessionLoss }) {
+  const prefix = owner ? "/api/owner" : API_URL + "/api";
+  const requestScope = useRef(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    requestScope.current = controller;
+    return () => controller.abort();
+  }, []);
+
+  const workspaceFetch = useCallback(async (path, options = {}) => {
+    const signals = [requestScope.current?.signal, options.signal].filter(Boolean);
+    const headers = new Headers(options.headers);
+    if (owner && options.method && options.method !== "GET") {
+      headers.set("X-DeployMate-Request", "1");
+      headers.set("X-CSRF-Token", owner.csrf_token);
+    }
+    const response = await fetch(path, {
+      ...options, headers, cache: "no-store", redirect: "error",
+      signal: signals.length ? AbortSignal.any(signals) : undefined,
+    });
+    if (owner && response.status === 401) onSessionLoss();
+    return response;
+  }, [owner, onSessionLoss]);
+
+  const readWorkspace = useCallback(async (path, options) => {
+    const response = await workspaceFetch(path, options);
+    if (!response.ok) throw Object.assign(new Error("Could not load the workspace."), { status: response.status });
+    const data = await response.json();
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new Error("Unexpected backend response.");
+    }
+    return data;
+  }, [workspaceFetch]);
+
   const [dashboard, setDashboard] = useState(null);
   const [health, setHealth] = useState(null);
   const [deployments, setDeployments] = useState([]);
@@ -49,6 +83,7 @@ function App() {
   const [logLevel, setLogLevel] = useState("ALL");
   const [logSearch, setLogSearch] = useState("");
   const [monitorLoading, setMonitorLoading] = useState("");
+  const [entryPending, setEntryPending] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [showForm, setShowForm] = useState(false);
@@ -56,6 +91,8 @@ function App() {
   const [formMessage, setFormMessage] = useState("");
   const [actionLoading, setActionLoading] = useState("");
   const [connectionState, setConnectionState] = useState("checking");
+  const demoMode = health?.demo_mode === true;
+  const canMutate = health?.demo_mode === false && connectionState === "connected";
   const [retryInfo, setRetryInfo] = useState(null);
   const recovery = useRef(null);
   const githubRequest = useRef(null);
@@ -65,7 +102,7 @@ function App() {
     version: "v1.0.0",
   });
 
-  async function fetchGitHubWorkflowRuns() {
+  const fetchGitHubWorkflowRuns = useCallback(async () => {
     if (!recovery.current) return;
 
     githubRequest.current?.abort();
@@ -76,8 +113,8 @@ function App() {
       setGithubError("");
 
       const data = await fetchWithTimeout(
-        `${API_URL}/api/github/workflow-runs`,
-        { signal: controller.signal }
+        `${prefix}/github/workflow-runs`,
+        { signal: controller.signal, request: readWorkspace }
       );
 
       if (githubRequest.current === controller) {
@@ -93,15 +130,16 @@ function App() {
         setGithubLoading(false);
       }
     }
-  }
+  }, [prefix, readWorkspace]);
 
   async function handleGitHubSync() {
+    if (!canMutate) return;
     try {
       setGithubSyncing(true);
       setGithubError("");
 
-      const response = await fetch(
-        `${API_URL}/api/github/sync`,
+      const response = await workspaceFetch(
+        `${prefix}/github/sync`,
         { method: "POST" }
       );
 
@@ -131,6 +169,8 @@ function App() {
 
   useEffect(() => {
     const connection = createDashboardRecovery({
+      prefix,
+      request: readWorkspace,
       onStart: () => {
         setLoading(true);
         setError("");
@@ -177,7 +217,7 @@ function App() {
       githubRequest.current?.abort();
       githubRequest.current = null;
     };
-  }, []);
+  }, [prefix, fetchGitHubWorkflowRuns, readWorkspace]);
 
   function handleInputChange(event) {
     const { name, value } = event.target;
@@ -190,12 +230,13 @@ function App() {
 
   async function handleCreateDeployment(event) {
     event.preventDefault();
+    if (!canMutate) return;
 
     try {
       setSubmitting(true);
       setFormMessage("");
 
-      const response = await fetch(`${API_URL}/api/deployments`, {
+      const response = await workspaceFetch(`${prefix}/deployments`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -231,16 +272,17 @@ function App() {
   }
 
   async function handleDeploymentAction(deploymentId, action, status = "") {
+    if (!canMutate) return;
     try {
       setActionLoading(deploymentId);
       setFormMessage("");
 
       const url =
         action === "start"
-          ? `${API_URL}/api/deployments/${deploymentId}/start`
-          : `${API_URL}/api/deployments/${deploymentId}/complete`;
+          ? `${prefix}/deployments/${deploymentId}/start`
+          : `${prefix}/deployments/${deploymentId}/complete`;
 
-      const response = await fetch(url, {
+      const response = await workspaceFetch(url, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -272,8 +314,8 @@ function App() {
       setAnalysisError("");
       setAnalysis(null);
 
-      const response = await fetch(
-        `${API_URL}/api/deployments/${deploymentId}/analysis`
+      const response = await workspaceFetch(
+        `${prefix}/deployments/${deploymentId}/analysis`
       );
 
       const result = await response.json();
@@ -291,13 +333,40 @@ function App() {
       setAnalysisLoading("");
     }
   }
+  async function addWorkspaceEntry(event, resource) {
+    event.preventDefault();
+    if (!canMutate || entryPending) return;
+    const form = event.currentTarget;
+    setEntryPending(resource);
+    setFormMessage("");
+    try {
+      const response = await workspaceFetch(prefix + "/" + resource, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(Object.fromEntries(new FormData(form))),
+      });
+      if (!response.ok) {
+        const detail = (await response.json()).detail;
+        throw new Error(typeof detail === "string" ? detail : "Check the submitted fields.");
+      }
+      form.reset();
+      await refreshDashboard({ afterMutation: true });
+      setFormMessage(resource === "monitors" ? "Monitor registered." : "Log recorded.");
+    } catch (error) {
+      if (error.name !== "AbortError") setFormMessage(error.message);
+    } finally {
+      setEntryPending("");
+    }
+  }
+
   async function handleMonitorCheck(monitorId) {
+    if (!canMutate) return;
     try {
       setMonitorLoading(monitorId);
       setFormMessage("");
 
-      const response = await fetch(
-        `${API_URL}/api/monitors/${monitorId}/check`,
+      const response = await workspaceFetch(
+        `${prefix}/monitors/${monitorId}/check`,
         { method: "POST" }
       );
 
@@ -318,12 +387,13 @@ function App() {
     }
   }
   async function handleResolveAlert(alertId) {
+    if (!canMutate) return;
     try {
       setAlertLoading(alertId);
       setFormMessage("");
 
-      const response = await fetch(
-        `${API_URL}/api/alerts/${alertId}/resolve`,
+      const response = await workspaceFetch(
+        `${prefix}/alerts/${alertId}/resolve`,
         {
           method: "POST",
         }
@@ -449,10 +519,11 @@ function App() {
       <main className="main-content" id="overview">
         <header className="topbar">
           <div>
-            <p className="breadcrumb">Workspace / Overview</p>
-            <h1>Dashboard</h1>
+            <p className="breadcrumb">{owner ? "Private workspace" : "Workspace / Overview"}</p>
+            <h1>{owner ? "Owner dashboard" : "Dashboard"}</h1>
             <p className="subtitle">
-              Monitor your deployments and application health.
+              {demoMode ? "Explore fictional deployment and monitoring records." :
+                "Monitor your deployments and application health."}
             </p>
           </div>
 
@@ -464,7 +535,19 @@ function App() {
             <RefreshCw size={16} className={loading ? "spin" : ""} />
             Refresh
           </button>
+          {demoMode && health?.hybrid_mode && (
+            <button type="button" className="refresh-button" onClick={onSignIn}>Owner sign in</button>
+          )}
+          {owner && (
+            <button type="button" className="refresh-button" onClick={onSignOut}>Sign out</button>
+          )}
         </header>
+
+        {demoMode && (
+          <p className="demo-notice" role="status">
+            <strong>Read-only portfolio demo.</strong> All data is fictional. Live checks, sync, and changes are disabled.
+          </p>
+        )}
 
         <section className={`connection-banner ${connectionState}`}>
           <div className="connection-info">
@@ -525,7 +608,7 @@ function App() {
             </div>
             <span className="live-label">
               <span className="status-dot"></span>
-              Auto-refresh: 15 sec
+              {demoMode || owner ? "Refresh on demand" : "Auto-refresh: 15 sec"}
             </span>
           </div>
 
@@ -565,7 +648,7 @@ function App() {
               <p>View and manage your recent deployments</p>
             </div>
 
-            <button
+            {canMutate && <button
               className="create-button"
               onClick={() => {
                 setFormMessage("");
@@ -574,11 +657,11 @@ function App() {
             >
               <Plus size={17} />
               Create Deployment
-            </button>
+            </button>}
           </div>
 
           {/* Create Deployment Form */}
-          {showForm && (
+          {canMutate && showForm && (
             <form className="deployment-form" onSubmit={handleCreateDeployment}>
               <h3>
                 <Rocket size={19} />
@@ -706,7 +789,7 @@ function App() {
 
                       <td>
                         <div className="deployment-actions">
-                          {deployment.status === "Queued" && (
+                          {canMutate && deployment.status === "Queued" && (
                             <button
                               className="action-button start-action"
                               disabled={actionLoading === deployment.id}
@@ -720,7 +803,7 @@ function App() {
                             </button>
                           )}
 
-                          {deployment.status === "Running" && (
+                          {canMutate && deployment.status === "Running" && (
                             <>
                               <button
                                 className="action-button success-action"
@@ -785,7 +868,7 @@ function App() {
                     <td colSpan="8" className="empty-state">
                       {loading
                         ? "Loading deployments..."
-                        : "No deployments found. Create your first deployment!"}
+                        : canMutate ? "No deployments found. Create your first deployment!" : "No deployments found."}
                     </td>
                   </tr>
                 )}
@@ -877,10 +960,10 @@ function App() {
           <div className="section-heading">
             <div>
               <h2>GitHub Actions Monitoring</h2>
-              <p>Track CI pipeline executions from your GitHub repository</p>
+              <p>{demoMode ? "Fictional CI workflow runs" : "Track CI pipeline executions from GitHub"}</p>
             </div>
 
-            <button
+            {canMutate && <button
               className="refresh-button"
               onClick={handleGitHubSync}
               disabled={githubSyncing}
@@ -890,7 +973,7 @@ function App() {
                 className={githubSyncing ? "spin" : ""}
               />
               {githubSyncing ? "Syncing..." : "Sync GitHub"}
-            </button>
+            </button>}
           </div>
 
           {githubError && (
@@ -1013,7 +1096,7 @@ function App() {
                       <td colSpan="7" className="empty-state">
                         {githubLoading
                           ? "Loading GitHub workflow runs..."
-                          : "No workflow runs found. Click Sync GitHub to retrieve them."}
+                          : canMutate ? "No workflow runs found. Click Sync GitHub to retrieve them." : "No workflow runs found."}
                       </td>
                     </tr>
                   )}
@@ -1021,10 +1104,6 @@ function App() {
               </table>
             </div>
 
-            <p className="stat-description">
-              Repository: abhishek03gl/DeployMate ·
-              Stored in PostgreSQL
-            </p>
           </div>
         </section>
 
@@ -1032,13 +1111,22 @@ function App() {
           <div className="section-heading">
             <div>
               <h2>Application Health Monitoring</h2>
-              <p>Live availability and response-time checks for registered applications</p>
+              <p>{demoMode ? "Sample availability and response-time history" :
+                "Live availability and response-time checks for registered applications"}</p>
             </div>
             <button className="refresh-button" onClick={() => refreshDashboard()}>
               <RefreshCw size={16} />
               Refresh monitors
             </button>
           </div>
+
+          {canMutate && (
+            <form className="panel entry-form" onSubmit={(event) => addWorkspaceEntry(event, "monitors")}>
+              <label>Monitor name<input name="name" required minLength={2} maxLength={100} /></label>
+              <label>Approved HTTPS URL<input name="url" type="url" required maxLength={500} /></label>
+              <button className="create-button" type="submit" disabled={!!entryPending}>Register monitor</button>
+            </form>
+          )}
 
           {monitors.length > 0 ? (
             <div className="stats-grid">
@@ -1077,14 +1165,14 @@ function App() {
                       : "Never"}
                   </p>
 
-                  <button
+                  {canMutate && <button
                     className="refresh-button"
                     onClick={() => handleMonitorCheck(monitor.id)}
                     disabled={monitorLoading === monitor.id}
                   >
                     <Activity size={16} />
                     {monitorLoading === monitor.id ? "Checking..." : "Check now"}
-                  </button>
+                  </button>}
                 </article>
               ))}
             </div>
@@ -1126,6 +1214,15 @@ function App() {
           )}
 
           {/* Log Severity Counters */}
+          {canMutate && (
+            <form className="panel entry-form" onSubmit={(event) => addWorkspaceEntry(event, "logs")}>
+              <label>Log application<input name="application" required minLength={2} maxLength={100} /></label>
+              <label>Level<select name="level"><option>INFO</option><option>WARNING</option><option>ERROR</option></select></label>
+              <label>Log message<input name="message" required maxLength={2000} /></label>
+              <button className="create-button" type="submit" disabled={!!entryPending}>Record log</button>
+            </form>
+          )}
+
           <div className="stats-grid">
             <article className="stat-card">
               <div className="stat-top">
@@ -1329,7 +1426,7 @@ function App() {
                         <td>{formatDate(alert.created_at)}</td>
 
                         <td>
-                          {alert.status === "Active" ? (
+                          {canMutate && alert.status === "Active" ? (
                             <button
                               className="action-button success-action"
                               disabled={alertLoading === alert.id}
@@ -1341,7 +1438,7 @@ function App() {
                             </button>
                           ) : (
                             <span className="completed-label">
-                              Resolved
+                              {alert.status === "Active" ? "Open" : "Resolved"}
                             </span>
                           )}
                         </td>
@@ -1453,4 +1550,6 @@ function App() {
   );
 }
 
-export default App;
+export default function App() {
+  return <Portfolio Dashboard={Dashboard} />;
+}
